@@ -31,7 +31,7 @@ def _prepared_memory_size(image: Any) -> int:
     # 持有的是 base64 字符串本身（比解码后大 4/3）。按解码长度计费会让
     # MAX_IMAGE_MEMORY_BYTES 名不副实（最坏超支三分之一）；文件路径形态的
     # 源在磁盘上，不占这份预算。base64 头部的零头忽略不计。
-    source = str(getattr(image, "prepared_source", "") or "")
+    source = image.prepared_source
     if not source.startswith("data:"):
         return 0
     _header, separator, encoded = source.partition(",")
@@ -65,8 +65,8 @@ class SessionCoordinator:
         self._gate = gate
         self._cancel_delay = cancel_delay
         self._notify_silence = notify_silence
-        self._max_image_memory_bytes = max(0, int(max_image_memory_bytes))
-        self._max_session_image_memory_bytes = max(0, int(max_session_image_memory_bytes))
+        self._max_image_memory_bytes = max_image_memory_bytes
+        self._max_session_image_memory_bytes = max_session_image_memory_bytes
         self._session_bytes: dict[str, int] = {}
         self._total_bytes = 0
         self._recount()
@@ -304,7 +304,7 @@ class SessionCoordinator:
             if before is None or event_at <= before
             for img in reversed(images)
         ):
-            if vision_skip_stickers and getattr(image, "is_sticker", False):
+            if vision_skip_stickers and image.is_sticker:
                 continue
             key = image.cache_key()
             if key in seen:

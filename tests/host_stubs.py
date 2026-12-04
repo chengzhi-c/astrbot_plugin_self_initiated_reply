@@ -73,6 +73,10 @@ def install_astrbot_stubs() -> None:
         event_filter.event_message_type = _passthrough_decorator
     if not hasattr(event_filter, "platform_adapter_type"):
         event_filter.platform_adapter_type = _passthrough_decorator
+    if not hasattr(event_filter, "after_message_sent"):
+        event_filter.after_message_sent = _passthrough_decorator
+    if not hasattr(event_filter, "on_decorating_result"):
+        event_filter.on_decorating_result = _passthrough_decorator
     if not hasattr(event_filter, "command_group"):
         event_filter.command_group = _command_group
     if not hasattr(event_filter, "PermissionType"):
@@ -144,7 +148,9 @@ def install_astrbot_stubs() -> None:
     if not hasattr(msg_evt_result, "MessageEventResult"):
         msg_evt_result.MessageEventResult = _FakeMessageEventResult
     if not hasattr(msg_evt_result, "ResultContentType"):
-        msg_evt_result.ResultContentType = _FakeEnum("LLM_RESULT")
+        msg_evt_result.ResultContentType = _FakeEnum("LLM_RESULT", "STREAMING_FINISH")
+    if not hasattr(event, "ResultContentType"):
+        event.ResultContentType = msg_evt_result.ResultContentType
 
     if not hasattr(provider_entities, "ProviderRequest"):
 
@@ -459,13 +465,18 @@ class _FakeMessageEventResult:
     def __init__(self) -> None:
         self.text = ""
         self.chain: list[Any] = []
+        self.result_content_type = None
 
     def message(self, text: str) -> _FakeMessageEventResult:
         self.text = str(text or "")
         self.chain = [self.text]
         return self
 
-    def set_result_content_type(self, _content_type: Any) -> _FakeMessageEventResult:
+    def get_plain_text(self) -> str:
+        return "".join(str(item) for item in self.chain)
+
+    def set_result_content_type(self, content_type: Any) -> _FakeMessageEventResult:
+        self.result_content_type = content_type
         return self
 
 
@@ -704,6 +715,7 @@ class FakeEvent:
         self._is_admin = is_admin
         self._result: Any = None
         self._extras: dict[str, Any] = {}
+        self._temporary_local_files: list[str] = []
         self.message_obj = types.SimpleNamespace(
             message_id="",
             sender=types.SimpleNamespace(user_id=sender_id, nickname=sender_id),
@@ -711,6 +723,7 @@ class FakeEvent:
         )
         self.session = types.SimpleNamespace(session_id=self.session_id)
         self._stopped = False
+        self._has_send_oper = False
         self.sent_texts: list[str] = []
 
     # sender / platform identity
@@ -745,6 +758,11 @@ class FakeEvent:
     def plain_result(self, text: str) -> Any:
         return _FakeMessageEventResult().message(text)
 
+    def cleanup_temporary_local_files(self) -> None:
+        for path in self._temporary_local_files:
+            Path(path).unlink(missing_ok=True)
+        self._temporary_local_files.clear()
+
     def set_extra(self, key: str, value: Any) -> None:
         self._extras[key] = value
 
@@ -757,6 +775,7 @@ class FakeEvent:
             self.sent_texts.append(str(getter()))
         else:
             self.sent_texts.append(str(getattr(message, "text", message) or ""))
+        self._has_send_oper = True
         return None
 
 

@@ -22,9 +22,11 @@
 /* ==== 令牌（主题变量与深色两份） ==== */
 
 :root {
-	/* 色向由 color-scheme 决定：无 data-theme 跟随系统，light/dark 显式。
+	/* 色向由 color-scheme 决定：无 data-selfreply-theme 跟随系统，light/dark 显式。
 	   取色一律 light-dark(浅, 深)，同一个令牌只写一处。 */
-	color-scheme: light dark;
+	--page-color-scheme: light dark;
+	/* 宿主桥接脚本会写行内 color-scheme，本页使用自己的主题偏好。 */
+	color-scheme: var(--page-color-scheme) !important;
 	--bg: light-dark(#f0f2f7, #0e0b08);
 	--surface: light-dark(#ffffff, #1a130d);
 	--surface-2: light-dark(#f5f7fb, #241b12);
@@ -76,7 +78,7 @@
 	--field-glow: light-dark(rgba(72, 84, 132, 0.2), rgba(224, 160, 64, 0.25));
 	--glass: light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.1));
 	/* 阴影是多层颜色列表，light-dark() 只接单个颜色，因此三个阴影令牌按色向各写
-	   一份：这里是浅色份，深色两份见下方 :root[data-theme="dark"] 与
+	   一份：这里是浅色份，深色两份见下方 :root[data-selfreply-theme="dark"] 与
 	   prefers-color-scheme 块，三处同名声明必须同值，改一处要同步另两处。 */
 	--shadow-btn:
 		inset 0 1px 0 rgba(255, 255, 255, 0.6), 0 1px 3px rgba(27, 30, 46, 0.06);
@@ -110,13 +112,13 @@
 	--sp-8: 24px;
 	--topbar-h: 88px;
 }
-:root[data-theme="light"] {
-	color-scheme: light;
+:root[data-selfreply-theme="light"] {
+	--page-color-scheme: light;
 }
 /* 阴影令牌的深色份（浅色份在 :root 的令牌块里，理由见那条注释）：本块与下方
    prefers-color-scheme 块的同名声明必须同值。 */
-:root[data-theme="dark"] {
-	color-scheme: dark;
+:root[data-selfreply-theme="dark"] {
+	--page-color-scheme: dark;
 	--shadow-btn:
 		inset 0 1px 0 rgba(247, 239, 230, 0.08), 0 1px 3px rgba(0, 0, 0, 0.6);
 	--shadow-drop:
@@ -126,14 +128,14 @@
 }
 /* select 箭头颜色写在 SVG 字面量里，var() 进不了 data URI，只能按色向写两份
    同值规则：显式深色一份，跟随系统一份。 */
-:root[data-theme="dark"] select {
+:root[data-selfreply-theme="dark"] select {
 	background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b09a80' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
-:root[data-theme="dark"] .theme-toggle .icon-dark {
+:root[data-selfreply-theme="dark"] .theme-toggle .icon-dark {
 	color: var(--spirit);
 }
 @media (prefers-color-scheme: dark) {
-	:root:not([data-theme]) {
+	:root:not([data-selfreply-theme]) {
 		--shadow-btn:
 			inset 0 1px 0 rgba(247, 239, 230, 0.08), 0 1px 3px rgba(0, 0, 0, 0.6);
 		--shadow-drop:
@@ -141,7 +143,7 @@
 		--shadow-card:
 			0 6px 24px -4px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.5);
 	}
-	:root:not([data-theme]) select {
+	:root:not([data-selfreply-theme]) select {
 		background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b09a80' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 	}
 }
@@ -513,9 +515,9 @@ code {
 	height: 16px;
 	display: none;
 }
-:root:not([data-theme]) .theme-toggle .icon-auto,
-:root[data-theme="light"] .theme-toggle .icon-light,
-:root[data-theme="dark"] .theme-toggle .icon-dark {
+:root:not([data-selfreply-theme]) .theme-toggle .icon-auto,
+:root[data-selfreply-theme="light"] .theme-toggle .icon-light,
+:root[data-selfreply-theme="dark"] .theme-toggle .icon-dark {
 	display: block;
 }
 html::after {
@@ -903,18 +905,22 @@ section.panel > * + * {
 	gap: 8px;
 }
 .btn-text-action {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
 	flex: none;
-	min-height: var(--control-h);
+	min-height: 28px;
 	white-space: nowrap;
-	padding: 2px 8px;
-	border: 1px solid var(--border-strong);
+	padding: 0 10px;
+	border: 1px solid var(--border);
 	border-radius: 6px;
-	background: var(--surface-2);
+	background: transparent;
 	color: var(--accent-text);
 	cursor: pointer;
 	font: inherit;
-	font-size: var(--fs-100);
-	font-weight: 700;
+	font-size: var(--fs-200);
+	font-weight: 600;
+	line-height: 1.2;
 	transition:
 		background 0.16s var(--ease),
 		border-color 0.16s var(--ease),
@@ -1853,7 +1859,7 @@ textarea {
 		display: none;
 	}
 	.btn-text-action {
-		min-height: var(--tap);
+		min-height: 32px;
 	}
 	.form {
 		padding-bottom: 152px;

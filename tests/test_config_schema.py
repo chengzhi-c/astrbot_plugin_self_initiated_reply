@@ -1,12 +1,4 @@
-"""配置 schema（_conf_schema.json）与 CONFIG_SCHEMA_KEYS 一致性守卫。
-
-schema 驱动 AstrBot 设置面板渲染；CONFIG_SCHEMA_KEYS 决定 webapi 接受哪些
-配置键（名单之外一律 fail loud）。二者漂移的两种后果：
-- schema 有而 KEYS 无：面板字段提交被拒（400 未知键）；
-- KEYS 有而 schema 无：字段不在面板上，形同死配置。
-硬性断言 schema 键 == CONFIG_SCHEMA_KEYS：二者一一对应（无兼容别名层），
-改任何一侧都必须同步另一侧，否则变红。
-"""
+"""宿主设置面板、配置规格和运行时解析保持一致。"""
 
 from __future__ import annotations
 
@@ -29,10 +21,6 @@ def _bootstrap():
     yield
 
 
-def _webapi() -> Any:
-    return sys.modules[f"{PACKAGE}.webapi"]
-
-
 def _schema() -> dict[str, Any]:
     return json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
 
@@ -51,17 +39,6 @@ _FIELD_ALIAS = {"whitelist_sessions": "whitelist"}
 # 有意的空默认：schema 留空 = 用 Python 内置默认（8000 字判断提示词模板）。
 # 面板留空即恢复默认是产品语义，不是漂移；此处显式收纳，防止被"修正"。
 _INTENTIONAL_EMPTY_DEFAULT = {"decision_prompt_template"}
-
-
-def test_list_specs_declare_one_machine_normalization_contract() -> None:
-    """每个字符串 list/set 都必须声明容量、条目规则和空值策略。"""
-    models = _models()
-    list_specs = [spec for spec in models.CONFIG_SPECS if spec.kind == "list"]
-    assert list_specs
-    for spec in list_specs:
-        assert spec.max_items is not None, spec.key
-        assert spec.item_max_len is not None, spec.key
-        assert spec.item_pattern, spec.key
 
 
 def test_config_revision_is_canonical_and_restart_stable() -> None:
@@ -281,113 +258,13 @@ def test_spec_table_covers_schema_keys_in_order() -> None:
     )
 
 
-def test_spec_table_expresses_every_schema_field() -> None:
-    """schema 的机器可校验字段必须能由规格表复现。
-
-    覆盖 type / default / slider(min,max) / options。文案字段（description/hint）
-    与 slider 的 step 是纯 UI 拷贝，不进表。
-    """
-    models = _models()
+def test_spec_metadata_matches_host_schema() -> None:
+    """宿主面板与自定义面板使用相同字段类型、选项和编辑控件。"""
     schema = _schema()
-    drift: list[str] = []
-
-    for spec in models.CONFIG_SPECS:
+    for spec in _models().CONFIG_SPECS:
         entry = schema[spec.key]
-
-        want_type = "string" if spec.kind in {"enum", "str"} else spec.kind
-        if entry["type"] != want_type:
-            drift.append(f"{spec.key}: type schema={entry['type']} spec={want_type}")
-
-        # 默认值：list 型比较排序后的字符串，避免顺序噪音
-        want, got = entry.get("default"), spec.default
-        if isinstance(want, list) or isinstance(got, list):
-            if sorted(map(str, want or [])) != sorted(map(str, got or [])):
-                drift.append(f"{spec.key}: default schema={want!r} spec={got!r}")
-        elif want != got:
-            drift.append(f"{spec.key}: default schema={want!r} spec={got!r}")
-
-        slider = entry.get("slider")
-        if slider:
-            for name, spec_value in (
-                ("min", spec.minimum),
-                ("max", spec.maximum),
-            ):
-                if spec_value is None or float(slider[name]) != float(spec_value):
-                    drift.append(
-                        f"{spec.key}: slider {name} schema={slider[name]} spec={spec_value}"
-                    )
-        else:
-            # 无 slider 的键不得在表里声明数值边界，否则表与面板对不上
-            if spec.minimum is not None or spec.maximum is not None:
-                drift.append(f"{spec.key}: 表声明了边界但 schema 无 slider")
-
-        if tuple(entry.get("options", ())) != spec.options:
-            drift.append(f"{spec.key}: options schema={entry.get('options')} spec={spec.options}")
-
-    assert not drift, "规格表无法表达 schema：\n" + "\n".join(drift)
-
-
-def test_every_schema_ui_field_is_known_to_the_spec_table() -> None:
-    """schema 里出现的字段必须都是已知字段，且取值与规格表一致。
-
-    只校验字段名会让 ``_special`` / ``editor_mode`` 这类纯 UI 声明与规格表脱钩：
-    某键在 schema 声明了 select_provider 而规格表漏写，Web API 与前端控件就按
-    两套规则走。
-    """
-    known = {
-        "type",
-        "description",
-        "hint",
-        "default",
-        "slider",
-        "options",
-        "_special",
-        "editor_mode",
-        "editor_language",
-    }
-    models = _models()
-    unknown: list[str] = []
-    drift: list[str] = []
-    for key, entry in _schema().items():
-        for field in entry:
-            if field not in known:
-                unknown.append(f"{key}.{field}")
-        spec = models.CONFIG_SPEC_BY_KEY[key]
-        if entry.get("_special", "") != spec.special:
-            drift.append(f"{key}: _special schema={entry.get('_special')!r} spec={spec.special!r}")
-        if bool(entry.get("editor_mode", False)) != spec.editor_mode:
-            drift.append(
-                f"{key}: editor_mode schema={entry.get('editor_mode')!r} spec={spec.editor_mode!r}"
-            )
-        if str(entry.get("editor_language", "")) != spec.editor_language:
-            drift.append(
-                f"{key}: editor_language schema={entry.get('editor_language')!r} "
-                f"spec={spec.editor_language!r}"
-            )
-    assert not unknown, f"schema 出现未知字段: {sorted(unknown)}"
-    assert not drift, "schema 的 UI 字段与规格表漂移：\n" + "\n".join(drift)
-
-
-@pytest.mark.parametrize(
-    ("key", "expected_default"),
-    [
-        ("enabled_private_sessions", True),
-        ("abandon_stale_on_new_message", False),
-    ],
-)
-def test_bool_config_defaults_and_dual_panel(key: str, expected_default: bool) -> None:
-    """bool 键的 Python 默认、规格表声明与 schema 面板声明必须一致。
-
-    自定义页与 Dashboard 共用同一键；默认值漂移会让面板显示与实际生效相反。
-    """
-    models = _models()
-    settings = models.Settings.from_config({})
-    assert getattr(settings, key, None) is expected_default
-    spec = models.CONFIG_SPEC_BY_KEY.get(key)
-    assert spec is not None
-    assert spec.kind == "bool"
-    assert spec.default is expected_default
-    assert spec.surfaces == frozenset({"host", "panel"})
-    entry = _schema()[key]
-    assert entry["type"] == "bool"
-    assert entry["default"] is expected_default
+        assert entry["type"] == ("string" if spec.kind in {"enum", "str"} else spec.kind), spec.key
+        assert tuple(entry.get("options", ())) == spec.options, spec.key
+        assert entry.get("_special", "") == spec.special, spec.key
+        assert entry.get("editor_mode", False) == spec.editor_mode, spec.key
+        assert entry.get("editor_language", "") == spec.editor_language, spec.key

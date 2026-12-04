@@ -45,7 +45,7 @@ class OutboundGateway:
         ledger: AttemptLedger | None = None,
     ) -> None:
         self._sender = sender
-        self._max_direct_sends = max(0, int(max_direct_sends))
+        self._max_direct_sends = max_direct_sends
         self._allow_direct = allow_direct
         self._ledger = ledger or AttemptLedger()
         self._direct_send_count = 0
@@ -126,8 +126,7 @@ class OutboundGateway:
             # 两条路径都不希望在这里把取消变成异常上抛，故统一只分类不重抛。
             outcome = SendOutcome(SendStatus.UNKNOWN, "sender cancelled after start")
         except Exception as exc:
-            # adapter 异常串常带带凭证的请求 URL（provider 与平台适配器都有），
-            # 与其余异常路径同一脱敏口径；redact_exc_text 一并挡住 __str__ 再抛。
+            # 平台适配器的异常文本可能包含带凭证的请求 URL。
             outcome = SendOutcome(SendStatus.UNKNOWN, redact_exc_text(exc))
         else:
             if raw_result is False:

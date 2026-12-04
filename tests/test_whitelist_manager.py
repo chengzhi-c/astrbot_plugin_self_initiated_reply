@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from ._support import core_loader
-from .host_stubs import capture_logs, messages_at_least
+from .host_stubs import FakeEvent, capture_logs, messages_at_least, with_plugin
 
 PACKAGE_NAME = "selfreply_whitelist_test_package"
 _load_modules = core_loader(PACKAGE_NAME)
@@ -427,6 +427,115 @@ async def test_remove_rollback_restores_runtime_umo_map(tmp_path: Path) -> None:
     assert ctx.runtime_umos == {group: {umo}, umo: {umo}}, (
         "回滚后运行期 UMO 映射丢失：该群的巡检将不再被访问"
     )
+
+
+@pytest.mark.parametrize("action", ["add", "remove"])
+def test_whitelist_rollback_keeps_sessions_first_seen_during_save(tmp_path, action: str) -> None:
+    """回滚期间仍在白名单内的新群消息必须继续被巡检发现。"""
+
+    async def scenario(plugin, _main):
+        startup = [
+            task
+            for task in plugin._background_tasks
+            if task is not plugin._scheduler.image_cleanup_task
+        ]
+        await asyncio.gather(*startup)
+        await plugin.on_message(FakeEvent(umo="fake:group:123", message_str="原会话"))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_sync = plugin._whitelist._sync_whitelist
+
+        async def fail_first_save():
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+                raise OSError("injected config write failure")
+            return await original_sync()
+
+        plugin._whitelist._sync_whitelist = fail_first_save
+        change = (
+            plugin._add_whitelist_session("fake:group:999")
+            if action == "add"
+            else plugin._remove_whitelist_session("fake:group:123")
+        )
+        task = asyncio.create_task(change)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await plugin.on_message(FakeEvent(umo="fake:group:456", message_str="保存期间的新消息"))
+            if action == "add":
+                await plugin.on_message(FakeEvent(umo="fake:group:999", message_str="临时会话"))
+        finally:
+            release.set()
+            with pytest.raises(OSError, match="injected config write failure"):
+                await task
+        assert plugin.settings.whitelist == {"123", "456"}
+        assert plugin._scheduler._runtime_umos_for_whitelist_item("456") == {"fake:group:456"}
+        assert plugin._scheduler._runtime_umos_for_whitelist_item("123") == {"fake:group:123"}
+        assert "fake:group:999" not in plugin._whitelist_runtime_umos
+        assert "999" not in plugin._whitelist_runtime_umos
+
+    with_plugin(
+        tmp_path, scenario, whitelist_sessions=["123", "456"], enabled_message_trigger=False
+    )
+
+
+@pytest.mark.parametrize("intervening_check", [False, True])
+def test_failed_remove_command_restores_other_adapter_followup(tmp_path, intervening_check) -> None:
+    """裸群号删除失败时，另一适配器的待回复消息和检查仍可继续。"""
+
+    async def scenario(plugin, main):
+        startup = [
+            task
+            for task in plugin._background_tasks
+            if task is not plugin._scheduler.image_cleanup_task
+        ]
+        await asyncio.gather(*startup)
+        current = "bot-a:GroupMessage:123"
+        other = "bot-b:GroupMessage:123"
+        for umo in (current, other):
+            await plugin.on_message(FakeEvent(umo=umo, message_str="等待回复的普通消息"))
+        other_event = plugin._last_events[other]
+        other_task = plugin._delay_tasks[other]
+        active_at = plugin._last_event_at[other]
+        image = SimpleNamespace(prepared_source="data:image/png;base64,aW1hZ2U=")
+        plugin._coordinator.capture_images(other, active_at, [image])
+        original_sync = plugin._whitelist._sync_whitelist
+        calls = 0
+
+        async def fail_first_save():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                if intervening_check:
+                    await plugin.on_message(
+                        FakeEvent(umo=other, message_str="/selfreply check", is_admin=True)
+                    )
+                raise OSError("injected config write failure")
+            return await original_sync()
+
+        plugin._whitelist._sync_whitelist = fail_first_save
+        command = FakeEvent(umo=current, message_str="/selfreply remove", is_admin=True)
+        await plugin.on_message(command)
+
+        assert "执行失败" in command.sent_texts[0]
+        assert plugin.settings.whitelist == {"123"}
+        assert current not in plugin._last_events
+        if intervening_check:
+            assert other not in plugin._last_events
+            assert other not in plugin._recent_image_events
+            assert other not in plugin._delay_tasks
+            return
+        assert plugin._last_events.get(other) is other_event
+        assert plugin._last_event_at[other] == active_at
+        assert plugin._recent_image_events[other][0][1] == [image]
+        assert plugin._delay_tasks[other] is not other_task
+        assert not plugin._delay_tasks[other].done()
+        assert (
+            plugin._pipeline.session_check_guard(other, force=False, expected_generation=None)
+            is None
+        )
+
+    with_plugin(tmp_path, scenario, whitelist_sessions=["123"])
 
 
 async def test_remove_rollback_runs_when_persist_is_cancelled(tmp_path: Path) -> None:

@@ -20,7 +20,7 @@ function themeAriaLabel(theme) {
   return `切换主题，当前：${THEME_ARIA_PREFIX[theme] || ""}${label}`;
 }
 export function currentTheme() {
-  return normalizeTheme(document.documentElement.getAttribute("data-theme"));
+  return normalizeTheme(document.documentElement.getAttribute("data-selfreply-theme"));
 }
 function cacheThemeLocally(theme) {
   try {
@@ -32,9 +32,9 @@ function cacheThemeLocally(theme) {
 }
 export function applyTheme(theme, themeToggle) {
   if (theme === "auto") {
-    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("data-selfreply-theme");
   } else {
-    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute("data-selfreply-theme", theme);
   }
   cacheThemeLocally(theme);
   if (!themeToggle) return;

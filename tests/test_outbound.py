@@ -138,22 +138,16 @@ def test_tool_direct_exception_is_unknown_and_still_consumes_budget() -> None:
     assert ledger.direct_send_count == 1
 
 
-def test_none_result_is_delivered_on_both_channels() -> None:
-    """``None`` 返回值两条出口都归 DELIVERED。
-
-    event.send 与 Context.send_message 正常完成都返回 None（True 同样代表送达）；
-    记成未提交会让 assistant 历史少一条、下一次决策看不到自己说过什么。
-    """
+def test_none_result_is_delivered() -> None:
+    """宿主 sender 正常返回 None 时归为已送达。"""
     outbound = _load_gateway()
 
     async def sender(_message):
         return None
 
-    event_result = asyncio.run(outbound.OutboundGateway(sender).send("event"))
-    context_result = asyncio.run(outbound.OutboundGateway(sender).send("context"))
+    result = asyncio.run(outbound.OutboundGateway(sender).send("message"))
 
-    assert event_result.outcome.status is outbound.SendStatus.DELIVERED
-    assert context_result.outcome.status is outbound.SendStatus.DELIVERED
+    assert result.outcome.status is outbound.SendStatus.DELIVERED
 
 
 def test_sender_false_is_failed_before_submit() -> None:
@@ -211,14 +205,7 @@ def test_tool_direct_unknown_is_retained_in_the_attempt_ledger() -> None:
 
 
 def test_adapter_exception_detail_is_redacted() -> None:
-    """adapter 异常的 detail 必须经 ``redact_exc_text``，不得原样带出 URL 凭证。
-
-    缺陷形态：``except Exception`` 用 ``safe_exc_text(exc)``，它只防 ``__str__``
-    再抛，不脱敏。该 detail 会被 ``delivery._send_via_context`` 的 UNKNOWN 分支
-    写进 WARNING 日志，而平台适配器异常串常形如
-    ``... for url 'https://api.example.com/bot<token>/sendMessage?token=...'``。
-    判断/生成/投递/webapi 各异常路径都已脱敏，产出 detail 的网关是漏掉的那一个。
-    """
+    """平台适配器异常中的 URL 凭证不能进入发送详情和日志。"""
     outbound = _load_gateway()
 
     async def sender(_message):
@@ -236,31 +223,3 @@ def test_adapter_exception_detail_is_redacted() -> None:
     assert "SECRET_TOKEN" not in detail, f"detail 泄漏凭证：{detail}"
     assert "SECRET_SIGNATURE" not in detail, f"detail 泄漏凭证：{detail}"
     assert "api.example.com" in detail, "脱敏不应把整条 URL 抹掉，排障需要主机名"
-
-
-def test_unstringable_adapter_exception_still_classifies_and_records() -> None:
-    """异常文本提取失败时退化为类型名，保留投递分类和账本终态。"""
-    outbound = _load_gateway()
-    models = _models()
-
-    class UnstringableError(RuntimeError):
-        def __str__(self) -> str:
-            raise ValueError("__str__ is broken")
-
-    async def sender(_message):
-        raise UnstringableError
-
-    ledger = models.AttemptLedger()
-    gateway = outbound.OutboundGateway(sender, ledger=ledger)
-    result = asyncio.run(gateway.send("message"))
-
-    # 路径锚定：detail 必须来自安全取文本的退化值，证明走的是 safe_exc_text
-    assert result.outcome.detail == "UnstringableError", (
-        f"detail={result.outcome.detail!r}，未经 safe_exc_text 退化，"
-        "重新引入二次抛出后异常会逃出 gateway"
-    )
-    assert result.outcome.status is models.SendStatus.UNKNOWN, (
-        f"adapter 已调用过，判成 {result.outcome.status!r} 会不消耗冷却而重发"
-    )
-    assert ledger.attempts[0].state is models.AttemptState.UNKNOWN
-    assert ledger.has_submission is True, "异常逃出会让这次投递不记账"

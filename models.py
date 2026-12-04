@@ -26,8 +26,9 @@ from typing import Any, Protocol
 from astrbot.api import logger
 
 PLUGIN_ID = "astrbot_plugin_self_initiated_reply"
-PLUGIN_VERSION = "1.5.8"
+PLUGIN_VERSION = "1.5.9"
 COMMAND_HANDLED_KEY = f"{PLUGIN_ID}:command_handled"
+DIRECT_REPLY_TEXT_KEY = f"{PLUGIN_ID}:direct_reply_text"
 STATE_VERSION = 4
 
 # 配置安全限制：防 OOM、费用滥用与性能降级的硬边界。
@@ -554,10 +555,11 @@ class ImageContextCallback(Protocol):
 
 
 class LocalGateCallback(Protocol):
-    """局部闸门回调（state 位置 + force 关键字调用，返回跳过原因或空串）。"""
+    """发送前复查会话范围和状态，返回跳过原因或空串。"""
 
     def __call__(
         self,
+        umo: str,
         state: SessionState,
         *,
         force: bool,
@@ -816,6 +818,8 @@ class SessionState:
     last_proactive_at: float = 0.0
     last_proactive_observed_at: float = 0.0
     last_proactive_text: str = ""
+    pending_direct_replies: dict[int, set[str]] = field(default_factory=dict, repr=False)
+    last_direct_reply_at: float = 0.0
     daily_key: str = field(default_factory=today_key)
     daily_count: int = 0
 
@@ -851,11 +855,16 @@ class SessionState:
         self,
         min_silence_sec: float,
         now: float,
+        *,
+        include_direct_reply: bool = False,
     ) -> float:
         """距最后一次活动的剩余静默；从未活跃按 0 计。"""
-        if not self.last_active_at:
+        if not min_silence_sec or not self.last_active_at:
             return 0.0
-        return max(0.0, min_silence_sec - (now - self.last_active_at))
+        last_activity = self.last_active_at
+        if include_direct_reply:
+            last_activity = max(last_activity, self.last_direct_reply_at)
+        return max(0.0, min_silence_sec - (now - last_activity))
 
     def age_sec(self, now: float) -> float:
         """距上次活跃的经过秒数（从未活跃按 0 计）。"""

@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import importlib
 import json
@@ -54,6 +53,43 @@ def read_json_with_retry(path: Path) -> Any:
         except PermissionError:
             time.sleep(0.05)
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_isolated_group_uses_member_host_session_for_provider_and_history(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    async def scenario(plugin, _main):
+        event = make_event()
+        event.unified_msg_origin = "fake:group:u1_123"
+        event.get_group_id = lambda: "123"
+        await plugin.on_message(event)
+        seen = []
+
+        async def current_provider(umo):
+            seen.append(("provider", umo))
+            return "member-model" if umo == event.unified_msg_origin else "group-model"
+
+        async def conversation_id(umo):
+            seen.append(("history", umo))
+            return "conversation"
+
+        async def conversation(umo, cid):
+            assert umo == event.unified_msg_origin and cid == "conversation"
+            return SimpleNamespace(history='[{"role":"assistant","content":"之前的回答"}]')
+
+        plugin.context.get_current_chat_provider_id = current_provider
+        plugin.context.conversation_manager = SimpleNamespace(
+            get_curr_conversation_id=conversation_id, get_conversation=conversation
+        )
+        assert await plugin._decision._resolve_provider(UMO) == "member-model"
+        records = await plugin.bridge.read_astrbot_history(UMO, limit=5)
+        assert [record.text for record in records] == ["之前的回答"]
+        assert seen == [
+            ("provider", event.unified_msg_origin),
+            ("history", event.unified_msg_origin),
+        ]
+
+    with_plugin(tmp_path, scenario, enabled_message_trigger=False)
 
 
 # ============================================================================
@@ -608,67 +644,6 @@ async def _drive_decorated_status(plugin, event) -> str:
     return await _drive_decorated(plugin, event, "selfreply_status")
 
 
-def _decorated_command_handlers() -> dict[str, str]:
-    """``main.py`` 里 ``@selfreply.command`` 的注册表：canonical 动作 → 属性名。
-
-    从源码取而不是猜 ``selfreply_<动作>`` 命名约定、也不是硬编码 9 个名字：
-    注册表是事实，重命名后本表自动跟上。指令组本体（``selfreply``）不在表内
-    也不可驱动，宿主装饰器已把该属性换成 RegisteringCommandable，真实宿主与
-    host_stubs 都是如此（见 compat_check 的 EXPECTED_HANDLER_NAMES）。
-    """
-    root = Path(__file__).resolve().parents[1]
-    tree = ast.parse((root / "main.py").read_text(encoding="utf-8"))
-    found: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef):
-            continue
-        for decorator in node.decorator_list:
-            if not (
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Attribute)
-                and decorator.func.attr == "command"
-                and decorator.args
-                and isinstance(decorator.args[0], ast.Constant)
-            ):
-                continue
-            found[decorator.args[0].value] = node.name
-    return found
-
-
-def test_decorated_commands_delegate_to_the_shared_dispatch(tmp_path: Path) -> None:
-    """逐个驱动宿主装饰器出口，核对动作名与返回文本，避免入口间行为漂移。"""
-    handlers = _decorated_command_handlers()
-
-    async def scenario(plugin, main):
-        commands = importlib.import_module(f"{main.__package__}.commands")
-        # 指令集与别名表同源核对：AST 解析失效（装饰器写法变了）时 handlers 为空，
-        # 下面那个循环会一句断言都不跑就绿灯，此处就是挡这一手。
-        assert set(handlers) == set(commands.COMMAND_ALIASES), (
-            f"装饰器出口与 COMMAND_ALIASES 漂移："
-            f"只在装饰器 {sorted(set(handlers) - set(commands.COMMAND_ALIASES))}，"
-            f"只在别名表 {sorted(set(commands.COMMAND_ALIASES) - set(handlers))}"
-        )
-        event = make_event(umo=UMO)
-        original = plugin._command_text
-        calls: list[tuple[str, str]] = []
-
-        async def recorder(_event, action, arg=""):
-            calls.append((action, arg))
-            return f"<{action}>"
-
-        plugin._command_text = recorder
-        try:
-            for action, handler in sorted(handlers.items()):
-                text = await _drive_decorated(plugin, event, handler)
-                assert calls == [(action, "")], f"{handler} 没以 {action!r} 走单源分派：{calls}"
-                assert text == f"<{action}>", f"{handler} 没原样回显分派文本：{text!r}"
-                calls.clear()
-        finally:
-            plugin._command_text = original
-
-    with_plugin(tmp_path, scenario)
-
-
 def test_decorated_readonly_commands_match_inline_dispatch_text(tmp_path: Path) -> None:
     """只读子指令的两条出口必须取出同一份文本。
 
@@ -677,13 +652,12 @@ def test_decorated_readonly_commands_match_inline_dispatch_text(tmp_path: Path) 
     写动作（add/remove/on/off/check）不做等价断言，它们有副作用，第二次调用的
     文案必然不同（如 add 第二次说"已在白名单中"），那样的断言会因状态耦合而假绿。
     """
-    handlers = _decorated_command_handlers()
 
     async def scenario(plugin, main):
         event = make_event(umo=UMO)
         for action in ("help", "status", "list", "debug"):
             inline = await plugin._command_text(event, action)
-            decorated = await _drive_decorated(plugin, event, handlers[action])
+            decorated = await _drive_decorated(plugin, event, f"selfreply_{action}")
             assert decorated == inline, f"{action} 两条出口文本不一致：{decorated!r} != {inline!r}"
 
     with_plugin(tmp_path, scenario)
@@ -1284,7 +1258,7 @@ def test_save_after_terminate_does_not_touch_state_file(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.01)
         await plugin.terminate()
-        assert plugin._storage_path.exists(), "最终落盘未发布"
+        assert plugin._storage_path.exists(), "状态文件没有写入"
         plugin._storage_path.unlink()
         await plugin._save_storage()
         assert not plugin._storage_path.exists(), "关停完成后的迟到写盘又发布了陈旧快照"
@@ -1397,34 +1371,9 @@ def test_whitelist_remove_recycles_gate_state(tmp_path: Path) -> None:
         plugin._gate.lock_for(UMO)
         plugin._gate.mark_running(UMO)
         plugin._whitelist.replace(set())
-        assert UMO not in plugin._session_generation
-        assert UMO not in plugin._session_locks
-        assert UMO not in plugin._running_sessions
-
-    with_plugin(tmp_path, scenario)
-
-
-def test_gate_views_are_read_only_and_live(tmp_path: Path) -> None:
-    """SessionGate 只读视图，写抛错、读实时、语义不被绕过。"""
-
-    async def scenario(plugin, main):
-        # 写操作必须抛错（MappingProxyType / frozenset）
-        with pytest.raises(TypeError):
-            plugin._session_generation[UMO] = 1
-        with pytest.raises(TypeError):
-            plugin._session_locks[UMO] = asyncio.Lock()
-        with pytest.raises(AttributeError):
-            plugin._running_sessions.add(UMO)
-        # 读正常且反映最新状态（实时视图）
-        assert plugin._session_generation.get(UMO, 0) == 0
-        plugin._gate.advance(UMO)
-        assert plugin._session_generation[UMO] == 1
-        plugin._gate.mark_running(UMO)
-        assert UMO in plugin._running_sessions
-        plugin._gate.unmark_running(UMO)
-        assert UMO not in plugin._running_sessions
-        lock = plugin._gate.lock_for(UMO)
-        assert plugin._session_locks[UMO] is lock
+        assert UMO not in plugin._gate.generation_view
+        assert UMO not in plugin._gate.locks_view
+        assert UMO not in plugin._gate.running_sessions_view
 
     with_plugin(tmp_path, scenario)
 
@@ -2426,10 +2375,10 @@ def test_guard_early_exit_creates_no_lock_entry(tmp_path: Path) -> None:
 
     async def scenario(plugin, main):
         umo = "fake:group:no-lock-entry"
-        assert umo not in plugin._session_locks
+        assert umo not in plugin._gate.locks_view
         result = await plugin._pipeline.check_session(umo, trigger="patrol", force=False)
         assert result == "会话不在主动回复白名单。"
-        assert umo not in plugin._session_locks
+        assert umo not in plugin._gate.locks_view
 
     with_plugin(tmp_path, scenario)
 

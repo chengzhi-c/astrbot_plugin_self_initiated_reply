@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections import deque
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -149,6 +150,8 @@ def append_recent_user_message(
 ) -> float:
     """Write last_active + recent user record. Does not advance generation."""
     stamped = now_ts() if active_at is None else active_at
+    # 同一时钟刻度的不同消息也须推进观察窗口，保留实际先后顺序。
+    stamped = max(stamped, math.nextafter(state.last_active_at, math.inf))
     state.last_active_at = stamped
     state.recent.append(
         MessageRecord(

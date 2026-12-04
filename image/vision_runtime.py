@@ -39,6 +39,7 @@ class VisionService:
         gate: SessionGate,
         is_stopping: Callable[[], bool],
         track_background_task: Callable[[Coroutine[Any, Any, None]], Any],
+        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
     ) -> None:
         self._settings = settings
         self._bridge = bridge
@@ -49,6 +50,7 @@ class VisionService:
         self._gate = gate
         self._is_stopping = is_stopping
         self._track_background_task = track_background_task
+        self._quarantine_task = quarantine_task
         self._parsers: dict[str, ImageParser] = {}
 
     def clear_parsers(self) -> None:
@@ -58,17 +60,17 @@ class VisionService:
     def get_image_parser(self, provider_id: str = "") -> ImageParser | None:
         if not self._settings.vision_enabled:
             return None
-        timeout = float(self._settings.vision_timeout_sec)
-        key = str(provider_id or "").strip()
+        key = provider_id
         parser = self._parsers.get(key)
         if parser is None:
             parser = ImageParser(
                 self._bridge,
                 provider_id=key,
                 recorder_bridge=MessageRecorderBridge(self._context),
-                timeout_sec=timeout,
+                timeout_sec=self._settings.vision_timeout_sec,
                 source_cache_dir=self._source_cache_dir,
                 data_root=self._data_root,
+                quarantine_task=self._quarantine_task,
             )
             self._parsers[key] = parser
         return parser
@@ -123,9 +125,8 @@ class VisionService:
             # ``extractor.extract_images`` 的归一化分支），每次各有独立的
             # ``_timeout_sec``。按 1 个超时推导会让「本来还能成功」的批次被
             # wait_for 掐断，只能退回 except TimeoutError 的部分救回路径。
-            concurrency = max(1, VISION_MAX_CONCURRENT)
-            waves = max(1, -(-len(images) // concurrency))
-            per_image = float(self._settings.vision_timeout_sec) * 2.0
+            waves = -(-len(images) // VISION_MAX_CONCURRENT)
+            per_image = self._settings.vision_timeout_sec * 2.0
             budget = max(5.0, min(MAX_FREEZE_BUDGET_SEC, waves * per_image + 5.0))
             prepared = await asyncio.wait_for(parser.prepare_batch(images), timeout=budget)
             if self._is_stopping() or not self._gate.is_current(umo, generation):
@@ -178,7 +179,7 @@ class VisionService:
             return ""
         images = self._coordinator.images_for(
             umo,
-            vision_age_sec=float(self._settings.vision_image_age_sec),
+            vision_age_sec=self._settings.vision_image_age_sec,
             vision_skip_stickers=self._settings.vision_skip_stickers,
             vision_max_images=self._settings.vision_max_images,
             before=before,

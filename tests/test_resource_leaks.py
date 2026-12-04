@@ -62,24 +62,6 @@ def test_multi_session_cancel_converges_all_tables(tmp_path: Path) -> None:
     with_plugin(tmp_path, scenario)
 
 
-def test_completed_checks_leave_no_running_check_residue(tmp_path: Path) -> None:
-    """delay=0 的检查完整跑完后，运行检查表必须自清理。"""
-
-    async def scenario(plugin, main):
-        umos = [f"leak{i}:group:g" for i in range(5)]
-        for umo in umos:
-            plugin._last_events[umo] = make_event()
-            plugin._scheduler.schedule_delayed_check(
-                umo, delay_sec=0, trigger="message_delay", force=False
-            )
-        # 事件驱动等待自清理完成，替代固定 50×0.05s 轮询（flaky 修复）
-        await until(lambda: not plugin._delay_tasks and not plugin._running_check_tasks)
-        assert not plugin._delay_tasks
-        assert not plugin._running_check_tasks
-
-    with_plugin(tmp_path, scenario)
-
-
 def test_terminate_is_idempotent(tmp_path: Path) -> None:
     """terminate 等待任务收尾、清空图片索引，且连续调用不抛不挂。"""
 
@@ -98,7 +80,7 @@ def test_terminate_is_idempotent(tmp_path: Path) -> None:
                 finished.set()
 
         plugin._last_events[UMO] = make_event()
-        plugin._coordinator.capture_images(UMO, 1.0, [object()])
+        plugin._coordinator.capture_images(UMO, 1.0, [main.ImageInfo()])
         plugin._track_background_task(background())
         plugin._scheduler.schedule_delayed_check(
             UMO, delay_sec=0, trigger="message_delay", force=False

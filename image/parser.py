@@ -23,6 +23,7 @@ import ssl
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -38,7 +39,13 @@ from ..models import (
     PLUGIN_ID,
 )
 from ..storage import fsync_dir, replace_with_retry
-from ..utils import redact_exc_text, redact_url, response_text, strip_log_control
+from ..utils import (
+    converge_cancelled_task,
+    redact_exc_text,
+    redact_url,
+    response_text,
+    strip_log_control,
+)
 from ._support import (
     ALLOWED_IMAGE_PORTS,
     HTTP_SCHEMES,
@@ -65,6 +72,7 @@ VISION_SYSTEM_PROMPT_TEXT = (
 VISION_PROMPT_VERSION = hashlib.sha256(
     (VISION_PROMPT_TEXT + VISION_SYSTEM_PROMPT_TEXT).encode("utf-8")
 ).hexdigest()[:12]
+VISION_CONVERGE_GRACE_SEC = 3.0
 
 
 _UNABLE_PATTERNS = re.compile(
@@ -487,6 +495,7 @@ class ImageParser:
         timeout_sec: float = 20.0,
         source_cache_dir: Path | None = None,
         data_root: Path | None = None,
+        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
     ) -> None:
         self._bridge = bridge
         self._provider_id = str(provider_id or "").strip()
@@ -502,6 +511,7 @@ class ImageParser:
         # 同 key 并发解析共享同一次 provider 调用（避免重复计费）
         self._inflight: dict[str, asyncio.Future] = {}
         self._timeout_sec = max(1.0, float(timeout_sec))
+        self._quarantine_task = quarantine_task
         self._source_cache_dir = Path(source_cache_dir) if source_cache_dir else None
         if self._source_cache_dir is not None:
             try:
@@ -674,59 +684,38 @@ class ImageParser:
         )
 
     async def parse(self, image_info: ImageInfo, *, umo: str = "") -> str | None:
-        """Parse one image and return a compact description, or ``None`` on failure."""
+        """Bound provider selection, source resolution and description to one budget."""
         if not image_info.has_any_source:
             return None
+        abandoned = False
+        task = asyncio.create_task(
+            self._parse_image(image_info, umo=umo, abandoned=lambda: abandoned)
+        )
+        converged = False
         try:
-            provider_id = await self._bridge.resolve_provider_id(umo, self._provider_id)
-            if not provider_id:
-                logger.info("[%s] no Vision provider available; skip image parsing", PLUGIN_ID)
+            done, _ = await asyncio.wait({task}, timeout=self._timeout_sec)
+            if not done:
+                abandoned = True
+                converged = True
+                await converge_cancelled_task(
+                    task,
+                    grace_sec=VISION_CONVERGE_GRACE_SEC,
+                    reason="image parsing timeout",
+                    quarantine_task=self._quarantine_task,
+                )
+                logger.info("[%s] image parsing timed out", PLUGIN_ID)
                 return None
-            cache_key = (
-                f"vision:{VISION_PROMPT_VERSION}|provider:{provider_id}|{image_info.cache_key()}"
-            )
-            cached = self._cache.get(cache_key)
-            if cached:
-                return cached
-            pending = self._inflight.get(cache_key)
-            if pending is not None:
-                # 同一图片正在并发解析：共享同一次 provider 调用，避免重复计费。
-                # shield 防止等待方被取消时把取消传播到共享 Future。
-                return await asyncio.shield(pending)
-            pending = asyncio.get_running_loop().create_future()
-            self._inflight[cache_key] = pending
-            result: str | None = None
-            try:
-                image_url = await self._resolve_image_url(image_info)
-                if not image_url:
-                    logger.info("[%s] no usable image source for parsing", PLUGIN_ID)
-                else:
-                    response = await asyncio.wait_for(
-                        self._bridge.llm_generate_direct(
-                            provider_id=provider_id,
-                            prompt=VISION_PROMPT_TEXT,
-                            system_prompt=VISION_SYSTEM_PROMPT_TEXT,
-                            temperature=0.2,
-                            max_tokens=120,
-                            image_urls=[image_url],
-                        ),
-                        timeout=self._timeout_sec,
-                    )
-                    description = response_text(response)
-                    if not description or self._is_unable_to_describe(description):
-                        logger.info("[%s] no usable description from provider", PLUGIN_ID)
-                    else:
-                        description = description.strip()
-                        if len(description) > MAX_DESCRIPTION_CHARS:
-                            description = description[:MAX_DESCRIPTION_CHARS].rstrip() + "..."
-                        self._cache.put(cache_key, description)
-                        result = description
-            finally:
-                # 无论成功/失败/取消，唤醒所有等待方；失败不写缓存
-                if not pending.done():
-                    pending.set_result(result)
-                self._inflight.pop(cache_key, None)
-            return result
+            return None if task.cancelled() else task.result()
+        except asyncio.CancelledError:
+            abandoned = True
+            if not converged:
+                await converge_cancelled_task(
+                    task,
+                    grace_sec=VISION_CONVERGE_GRACE_SEC,
+                    reason="image parsing cancelled",
+                    quarantine_task=self._quarantine_task,
+                )
+            raise
         except TimeoutError:
             logger.info("[%s] image parsing timed out", PLUGIN_ID)
             return None
@@ -735,6 +724,61 @@ class ImageParser:
             # query 凭证），与 decision/adapters 同口径脱敏后再记日志。
             logger.warning("[%s] image parsing failed: %s", PLUGIN_ID, redact_exc_text(exc))
             return None
+
+    async def _parse_image(
+        self, image_info: ImageInfo, *, umo: str, abandoned: Callable[[], bool]
+    ) -> str | None:
+        provider_id = await self._bridge.resolve_provider_id(umo, self._provider_id)
+        if abandoned():
+            return None
+        if not provider_id:
+            logger.info("[%s] no Vision provider available; skip image parsing", PLUGIN_ID)
+            return None
+        cache_key = (
+            f"vision:{VISION_PROMPT_VERSION}|provider:{provider_id}|{image_info.cache_key()}"
+        )
+        cached = self._cache.get(cache_key)
+        if cached:
+            return cached
+        pending = self._inflight.get(cache_key)
+        if pending is not None:
+            # 等待方退出只取消自己的等待，保留共享识图请求。
+            return await asyncio.shield(pending)
+        pending = asyncio.get_running_loop().create_future()
+        self._inflight[cache_key] = pending
+        result: str | None = None
+        try:
+            image_url = await self._resolve_image_url(image_info)
+            if abandoned():
+                return None
+            if not image_url:
+                logger.info("[%s] no usable image source for parsing", PLUGIN_ID)
+                return None
+            response = await self._bridge.llm_generate_direct(
+                provider_id=provider_id,
+                prompt=VISION_PROMPT_TEXT,
+                system_prompt=VISION_SYSTEM_PROMPT_TEXT,
+                temperature=0.2,
+                max_tokens=120,
+                image_urls=[image_url],
+            )
+            # SDK 可吞掉取消；已放弃的调用不得把迟到结果写进共享缓存。
+            if abandoned():
+                return None
+            description = response_text(response)
+            if not description or self._is_unable_to_describe(description):
+                logger.info("[%s] no usable description from provider", PLUGIN_ID)
+                return None
+            description = description.strip()
+            if len(description) > MAX_DESCRIPTION_CHARS:
+                description = description[:MAX_DESCRIPTION_CHARS].rstrip() + "..."
+            self._cache.put(cache_key, description)
+            result = description
+            return result
+        finally:
+            if not pending.done():
+                pending.set_result(result)
+            self._inflight.pop(cache_key, None)
 
     @staticmethod
     def cleanup_source_cache(
@@ -751,7 +795,7 @@ class ImageParser:
         cache_root = Path(root)
         if not cache_root.is_dir():
             return 0
-        # 保留窗口的下限夹取在 scheduler._image_age_sec，此处只按传入值执行。
+        # 保留窗口由 Settings 校验，此处只按传入值执行。
         # 清理起点同时是两道闸的共同边界：晚于它写入的文件既不算过期，也不算
         # 可驱逐（见 _remove_over_quota_cache_files 的 not_before）。
         snapshot_now = time.time() if now is None else now
@@ -829,7 +873,11 @@ class ImageParser:
 
         if image_info.file_path:
             file_value = str(image_info.file_path).strip()
-            if url_scheme(file_value) in HTTP_SCHEMES:
+            if file_value.startswith("data:"):
+                decoded = await asyncio.to_thread(self._decode_data_url, file_value)
+                if decoded is not None:
+                    return file_value
+            elif url_scheme(file_value) in HTTP_SCHEMES:
                 data_url = await self._fetch_image_data_url(file_value)
                 if data_url:
                     return data_url
@@ -837,16 +885,17 @@ class ImageParser:
                 # _download_image_data_url 自己记 WARNING。
                 # 两者分级的原因是否则第一种会把第二种淹没。
                 logger.info("[%s] image URL download failed: %s", PLUGIN_ID, redact_url(file_value))
-            path = Path(file_value)
-            # 本地路径一律走 allowlist：trusted_local_path 是提取层的推断值，
-            # 可被对端伪造。相对路径经录制桥解析后同样受同一判据约束。
-            if not path.is_absolute() and self._recorder_bridge:
-                resolved = await self._recorder_bridge.resolve_relative_path(file_value)
-                if resolved is not None:
-                    path = resolved
-            data_url = await asyncio.to_thread(self._file_to_data_url, path)
-            if data_url:
-                return data_url
+            else:
+                path = Path(file_value)
+                # 本地路径一律走 allowlist：trusted_local_path 是提取层的推断值，
+                # 可被对端伪造。相对路径经录制桥解析后同样受同一判据约束。
+                if not path.is_absolute() and self._recorder_bridge:
+                    resolved = await self._recorder_bridge.resolve_relative_path(file_value)
+                    if resolved is not None:
+                        path = resolved
+                data_url = await asyncio.to_thread(self._file_to_data_url, path)
+                if data_url:
+                    return data_url
 
         if image_info.url:
             data_url = await self._fetch_image_data_url(image_info.url)
@@ -856,14 +905,13 @@ class ImageParser:
             logger.info("[%s] image URL download failed: %s", PLUGIN_ID, redact_url(image_info.url))
         return None
 
-    def _materialize_data_url(self, data_url: str) -> Path | None:
-        """Persist a validated data URL using a content-addressed local path."""
+    @staticmethod
+    def _decode_data_url(data_url: str) -> tuple[str, bytes] | None:
         header, separator, encoded = data_url.partition(",")
         if not separator or ";base64" not in header:
             return None
         mime = header[5:].split(";", 1)[0].lower().strip()
-        extension = MIME_EXTENSIONS.get(mime)
-        if not extension:
+        if mime not in MIME_EXTENSIONS or len(encoded) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
             return None
         try:
             content = base64.b64decode(encoded, validate=True)
@@ -871,6 +919,15 @@ class ImageParser:
             return None
         if not content or len(content) > MAX_IMAGE_BYTES or sniff_image_mime(content) != mime:
             return None
+        return mime, content
+
+    def _materialize_data_url(self, data_url: str) -> Path | None:
+        """Persist a validated data URL using a content-addressed local path."""
+        decoded = self._decode_data_url(data_url)
+        if decoded is None:
+            return None
+        mime, content = decoded
+        extension = MIME_EXTENSIONS[mime]
         digest = hashlib.sha256(content).hexdigest()
         root = self._source_cache_dir
         if root is None:

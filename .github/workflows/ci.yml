@@ -118,13 +118,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # 两个锁定版都是硬门禁，理由不同：4.23.3 是契约与 metadata 声明的宿主版本
+        # 锁定版都是硬门禁：4.23.3 是契约与 metadata 声明的宿主版本
         # 下限基线；4.27.2 是复现本插件所依赖宿主变更的那一版（宿主的
         # CommandFilter.init_handler_md 从 inspect.signature(handler) 改为
         # inspect.signature(handler, eval_str=True)）。
-        # latest 仍是上游漂移预警（continue-on-error），由 nightly schedule 驱动。
-        # 三者的 requires-python 都是 >=3.12，与下方的 3.12 一致。
-        astrbot: ["4.23.3", "4.27.2", "latest"]
+        # 4.29.4 与 4.30.0 覆盖 Agent 切换前后；4.30.3 为当前基线。
+        # latest 是 nightly 驱动的上游漂移预警。
+        astrbot: ["4.23.3", "4.27.2", "4.29.4", "4.30.0", "4.30.3", "latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -141,17 +141,26 @@ jobs:
           else
             pip install "astrbot==${{ matrix.astrbot }}"
           fi
-          pip install -e ".[dev]"
+      - name: Build deployment archive
+        run: git archive --format=zip --prefix=astrbot_plugin_self_initiated_reply/ -o "$RUNNER_TEMP/selfreply.zip" HEAD
+      - name: Install deployment with core dependencies
+        run: python scripts/install_check.py "$RUNNER_TEMP/selfreply.zip"
+        continue-on-error: ${{ matrix.astrbot == 'latest' }}
       - name: Host compatibility smoke
         # 除符号存在性外，本脚本还走一遍宿主的加载路径（_handler_signature_gaps
         # 照抄 inspect.signature(handler, eval_str=True)）：符号全绿而插件在该宿主上
-        # 装不上，是符号检查看不见的一类。两个锁定版都是硬门禁，latest 只告警。
+        # 装不上，是符号检查看不见的一类。锁定版都是硬门禁，latest 只告警。
         run: python scripts/compat_check.py
         continue-on-error: ${{ matrix.astrbot == 'latest' }}
-      - name: Host platform adapter drift guard
-        # 平台适配器落盘位置漂移预警，需要真实宿主源码：适配器一旦改用 <data>
-        # 之外的系统临时目录，插件 allowlist 会静默拒掉真实图片，普通测试套件
-        # 里看不出来。按 metadata.yaml 的 astrbot_version 下限精确锚定版本，
-        # 只在装了该锁定版的作业上真跑，其余腿 skip 而非失败。
-        run: pytest tests/test_vision.py -k host_platform_adapters -p no:cacheprovider --no-cov -q -rs
+      - name: Reproduce existing core certificate version
+        if: matrix.astrbot == '4.30.3'
+        # 核心更新后可继续锁定已安装的依赖版本，插件安装须兼容该状态。
+        run: |
+          pip install --no-deps certifi==2026.7.22
+          python scripts/install_check.py "$RUNNER_TEMP/selfreply.zip"
+      - name: Install runtime test dependencies
+        run: pip install "pytest>=8,<10" "pytest-asyncio>=1,<2"
+        continue-on-error: ${{ matrix.astrbot == 'latest' }}
+      - name: Native agent runtime integration
+        run: pytest tests/test_real_host_runtime.py -p no:cacheprovider -q -rs
         continue-on-error: ${{ matrix.astrbot == 'latest' }}

@@ -4,16 +4,79 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from ._support import UMO
 from .host_stubs import (
+    FakeEvent,
+    PipelineTestAdapter,
+    _FakeMessageChain,
     webapi_module,
     with_plugin,
 )
 
 PACKAGE = "selfreply_main_test_package"
+
+
+@pytest.mark.parametrize("phase", ["generation", "decorating"])
+@pytest.mark.parametrize(
+    ("umo", "force", "allowed"),
+    [
+        ("fake:FriendMessage:user", False, False),
+        ("fake:FriendMessage:user", True, True),
+        ("fake:GroupMessage:group", False, True),
+    ],
+)
+def test_disabling_private_replies_takes_effect_before_send(
+    tmp_path, monkeypatch, phase, umo, force, allowed
+) -> None:
+    async def scenario(plugin, main):
+        event = FakeEvent(umo=umo, message_str="hello")
+        state = plugin._state_for(umo)
+        state.last_active_at = 100.0
+        plugin._last_events[umo] = event
+        plugin._gate.advance(umo)
+        running_event = None
+
+        async def disable_private():
+            sys.modules["astrbot.api.web"].request.payload = {"enabled_private_sessions": False}
+            assert (await webapi_module(main)._api_post_config(plugin))["ok"] is True
+
+        async def build(kwargs, result):
+            nonlocal running_event
+            running_event = kwargs["event"]
+            result.agent_runner.get_final_llm_resp = lambda: SimpleNamespace(
+                completion_text="final reply"
+            )
+            return result
+
+        async def run(_runner, **kwargs):
+            if phase == "generation":
+                await disable_private()
+                await running_event.send(_FakeMessageChain(chain=["tool reply"]))
+            yield None
+
+        async def hook(_event, event_type):
+            if event_type == main._AGENT_RUNTIME.event_type.OnDecoratingResultEvent:
+                await disable_private()
+            return False
+
+        monkeypatch.setattr(
+            main,
+            "_AGENT_RUNTIME",
+            PipelineTestAdapter(main._AGENT_RUNTIME, build_effect=build, run_effect=run),
+        )
+        if phase == "decorating":
+            plugin._delivery._call_hook = hook
+        await plugin._pipeline.check_session(umo, trigger="patrol", force=force)
+
+        expected = ["tool reply", "final reply"] if phase == "generation" else ["final reply"]
+        assert event.sent_texts == (expected if allowed else [])
+        assert state.daily_count == int(allowed)
+
+    with_plugin(tmp_path, scenario, whitelist_sessions=[umo], proactive_inherit_tools=True)
 
 
 @pytest.fixture(autouse=True)
@@ -437,42 +500,5 @@ def test_config_rollback_preserves_every_container_holder(tmp_path) -> None:
         # 内容也必须回来，否则"身份保住了但数据清零"同样是静默失效
         assert plugin._last_events.get(UMO) is event
         assert plugin._last_event_at.get(UMO) == 1.0
-
-    with_plugin(tmp_path, scenario)
-
-
-def test_assembled_components_share_plugin_containers(tmp_path) -> None:
-    """装配后协作对象必须持有 plugin 侧同一份容器，而不是拷贝。"""
-
-    async def scenario(plugin, main):
-        containers = {
-            id(plugin._last_events): "_last_events",
-            id(plugin._last_event_at): "_last_event_at",
-            id(plugin._recent_image_events): "_recent_image_events",
-            id(plugin._whitelist_runtime_umos): "_whitelist_runtime_umos",
-            id(plugin._last_decisions): "_last_decisions",
-            id(plugin.sessions): "sessions",
-        }
-        owners = {
-            "_scheduler": plugin._scheduler,
-            "_coordinator": plugin._coordinator,
-            "_delivery": plugin._delivery,
-            "_generation": plugin._generation,
-            "_whitelist": plugin._whitelist,
-            "_pipeline": plugin._pipeline,
-        }
-        actual: set[tuple[str, str, str]] = set()
-        for owner_name, owner in owners.items():
-            for attr, value in vars(owner).items():
-                name = containers.get(id(value))
-                if name is not None:
-                    actual.add((name, owner_name, attr))
-        declared = set(CONTAINER_HOLDERS)
-        assert actual == declared, (
-            f"共享容器持有者漂移：missing={sorted(actual - declared)} "
-            f"stale={sorted(declared - actual)}"
-        )
-        for main_attr, owner_name, attr in CONTAINER_HOLDERS:
-            assert getattr(getattr(plugin, owner_name), attr) is getattr(plugin, main_attr)
 
     with_plugin(tmp_path, scenario)

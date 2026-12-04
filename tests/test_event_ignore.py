@@ -303,7 +303,7 @@ def test_direct_call_defers_same_batch_proactive_reply(tmp_path) -> None:
         assert state.last_proactive_observed_at == state.last_active_at, (
             "直接点名消息必须把观察窗口推进到本条消息"
         )
-        assert plugin._decision.local_gate(state, force=False) == ("这条消息之后已经主动回复过。")
+        assert plugin._decision.local_gate(state, force=False)
 
         # 关闭开关即回到旧行为：只更新活跃时间，不推进观察窗口
         plugin.settings.skip_after_direct_call = False

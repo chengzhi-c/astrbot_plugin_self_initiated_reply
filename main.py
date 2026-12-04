@@ -5,10 +5,6 @@
 一个流程的构造顺序。业务规则不在这里：判断属 ``decision``，生成属
 ``generation``，发送状态机属 ``delivery``，定时与巡检属 ``scheduler``，
 会话状态属 ``session_coordinator``。
-
-模块顶部的 import 被 ``_AGENT_RUNTIME`` 分成两段（故 ruff 对本文件忽略
-E402）：宿主私有符号必须先经适配层探测并绑到模块级名字，后续模块才能拿到
-可被测试替换的那几个名字；整体上移会断掉这条测试缝。
 """
 
 from __future__ import annotations
@@ -16,33 +12,12 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, Coroutine
-from types import MappingProxyType
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.event.filter import PermissionType, permission_type
 from astrbot.api.star import Context, Star, register
-
-from .message_ingress import handle_incoming_message
-from .runtime_adapter import AstrBotRuntimeAdapter
-from .session_gate import SessionGate
-
-# 指令处理器的产出类型：每个 @selfreply.command 处理器都是 async generator，
-# 逐条 yield event.plain_result(...)。
-#
-# **必须是运行时可解析的名字，不能放回 TYPE_CHECKING 块**：宿主注册处理器时调
-# `inspect.signature(handler, eval_str=True)`（4.27.2 起），会把字符串注解真的
-# eval 一遍，TYPE_CHECKING-only 的名字在那一步 NameError，整个插件拒绝加载。
-CommandReply = AsyncGenerator[Any, None]
-
-_AGENT_RUNTIME = AstrBotRuntimeAdapter.from_host()
-
-# 宿主私有符号收敛：值全部来自适配层探测；模块级名字保留供测试替换，
-# 加载期缺失由 AstrBotRuntimeAdapter.validate() 的契约断言兜底。
-call_event_hook = _AGENT_RUNTIME.capabilities.call_event_hook
-get_astrbot_config_path = _AGENT_RUNTIME.capabilities.config_path_fn
-get_astrbot_plugin_data_path = _AGENT_RUNTIME.capabilities.plugin_data_path_fn
 
 from .adapters import AstrBotBridge
 from .commands import (
@@ -54,6 +29,7 @@ from .delivery import DeliveryRunner
 from .generation import GenerationRunner
 from .image import ImageInfo
 from .image.vision_runtime import VisionService
+from .message_ingress import handle_incoming_message, record_direct_reply
 from .models import (
     ADMIN_COMMAND_ACTIONS,
     COMMAND_HANDLED_KEY,
@@ -64,6 +40,7 @@ from .models import (
     SESSION_CANCEL_COMMAND_ACTIONS,
     SHUTDOWN_TASK_DRAIN_TIMEOUT_SEC,
     TERMINATE_TASK_TIMEOUT_SEC,
+    CheckTrigger,
     PluginLifecycle,
     SessionState,
     Settings,
@@ -78,8 +55,10 @@ from .plugin_state import (
     track_background_task,
     track_critical_task,
 )
+from .runtime_adapter import AstrBotRuntimeAdapter
 from .scheduler import SessionScheduler
 from .session_coordinator import SessionCoordinator
+from .session_gate import SessionGate
 from .session_pipeline import SessionPipeline
 from .storage import (
     apersist_settings_config,
@@ -95,10 +74,19 @@ from .utils import (
     is_explicit_direct_call,
     redact_exc_text,
     session_group_id,
+    session_is_private,
     session_whitelisted,
 )
 from .webapi import load_ui_prefs, register_web_apis
 from .whitelist import WhitelistManager
+
+# 宿主注册处理器时会解析字符串注解，类型别名须在运行时存在。
+CommandReply = AsyncGenerator[Any, None]
+
+_AGENT_RUNTIME = AstrBotRuntimeAdapter.from_host()
+call_event_hook = _AGENT_RUNTIME.capabilities.call_event_hook
+get_astrbot_config_path = _AGENT_RUNTIME.capabilities.config_path_fn
+get_astrbot_plugin_data_path = _AGENT_RUNTIME.capabilities.plugin_data_path_fn
 
 
 @register(
@@ -135,7 +123,8 @@ class SelfInitiatedReplyPlugin(Star):
         self.runtime_enabled = self.settings.enabled
 
         # 桥只作历史记录读取用；表情包与 livingmemory 走 AstrBot 正常 LLM 管线。
-        self.bridge = AstrBotBridge(context)
+        self._last_events: dict[str, AstrMessageEvent] = {}
+        self.bridge = AstrBotBridge(context, self._last_events)
 
         # 首次规范化落盘的判定在这里，落盘本体延后到构造末尾与其余启动
         # 磁盘 IO 一起执行：此处 spawn 路径不可用，且写盘含 fsync，
@@ -149,7 +138,6 @@ class SelfInitiatedReplyPlugin(Star):
             self.settings.whitelist,
             self.settings.recent_message_limit,
         )
-        self._last_events: dict[str, AstrMessageEvent] = {}
         self._last_event_at: dict[str, float] = {}
         self._recent_image_events: dict[str, deque[tuple[float, list[ImageInfo]]]] = {}
         self._image_cache_dir = self._storage_path.parent / "image_cache"
@@ -263,6 +251,7 @@ class SelfInitiatedReplyPlugin(Star):
             gate=self._gate,
             is_stopping=lambda: self._stopping,
             track_background_task=self._track_background_task,
+            quarantine_task=self._quarantine_task,
         )
         self._scheduler = SessionScheduler(
             settings=self.settings,
@@ -343,8 +332,8 @@ class SelfInitiatedReplyPlugin(Star):
             tracked_umos=lambda: (
                 set(self._last_events)
                 | set(self._delay_tasks)
-                | set(self._running_sessions)
-                | set(self._session_locks)
+                | set(self._gate.running_sessions_view)
+                | set(self._gate.locks_view)
             ),
         )
 
@@ -364,6 +353,7 @@ class SelfInitiatedReplyPlugin(Star):
 
     def _local_gate(
         self,
+        umo: str,
         state: SessionState,
         *,
         force: bool,
@@ -373,6 +363,8 @@ class SelfInitiatedReplyPlugin(Star):
         经实例属性惰性查找 ``self._decision``：测试替换 _decision 后仍指向最新实现，
         与装配层其余回调的测试缝一致。
         """
+        if not force and not self.settings.enabled_private_sessions and session_is_private(umo):
+            return "未启用私聊主动回复。"
         return self._decision.local_gate(state, force=force)
 
     def _state_for(self, umo: str) -> SessionState:
@@ -382,14 +374,7 @@ class SelfInitiatedReplyPlugin(Star):
         return refresh_admin_ids(self)
 
     async def _normalize_config_off_loop(self) -> None:
-        """规范化落盘：只有磁盘写进线程，宿主配置对象留在事件循环上。
-
-        不能整段丢给 ``to_thread``：还会对宿主 ``AstrBotConfig`` 做
-        ``clear()`` + ``update()`` 并调它的 ``save_config``。
-        宿主对象在循环线程上被其它协程读，工作线程里清空再逐键回填会让它们看到
-        空表或半填状态；``save_config`` 若触碰事件循环也会在线程里直接失败。
-        ``storage.apersist_settings_config`` 正是这个拆法，直接复用。
-        """
+        """磁盘写入在线程完成，宿主配置对象在事件循环内同步，避免并发读到半份配置。"""
         try:
             written = await apersist_settings_config(
                 self._config_path,
@@ -508,6 +493,14 @@ class SelfInitiatedReplyPlugin(Star):
         """事件监听器：收集白名单会话消息，驱动主动回复的判断与调度。"""
         await handle_incoming_message(self, event)
 
+    @filter.on_decorating_result(priority=-1000)
+    async def on_decorating_result(self, event: AstrMessageEvent) -> None:
+        record_direct_reply(self, event, before_send=True)
+
+    @filter.after_message_sent()
+    async def on_after_message_sent(self, event: AstrMessageEvent) -> None:
+        record_direct_reply(self, event)
+
     @staticmethod
     def _is_command_entry(event: AstrMessageEvent, text: str) -> bool:
         """Require an explicit command entry before consuming the event.
@@ -521,20 +514,6 @@ class SelfInitiatedReplyPlugin(Star):
         # is_explicit_direct_call 的第一判据就是宿主的 is_at_or_wake_command，
         # 不再重复调一次（宿主 callable 被同一个事件跑两遍）。
         return is_explicit_direct_call(event, text)
-
-    # 只读视图：数据归属 SessionGate，以下 property 供既有调用点与测试
-    # 以原字段名访问。读侧返回只读视图，外部误写会在运行时直接抛错。
-    @property
-    def _session_generation(self) -> MappingProxyType[str, int]:
-        return self._gate.generation_view
-
-    @property
-    def _running_sessions(self) -> frozenset[str]:
-        return self._gate.running_sessions_view
-
-    @property
-    def _session_locks(self) -> MappingProxyType[str, asyncio.Lock]:
-        return self._gate.locks_view
 
     def _prune_session(self, umo: str) -> None:
         """会话回收单点：代次/锁/运行标记/最近裁决 + 会话状态内存回收。
@@ -559,7 +538,47 @@ class SelfInitiatedReplyPlugin(Star):
     async def _remove_whitelist_session(self, umo: str) -> bool:
         async with self._config_lock:
             self._reject_if_not_running("修改白名单")
-            return await self._whitelist.remove(umo)
+            events = {
+                session: (event, self._last_event_at[session])
+                for session, event in self._last_events.items()
+            }
+            images = self._coordinator.snapshot_images()
+            delayed = set(self._delay_tasks)
+            cleared_events: dict[str, tuple[Any, float, int]] = {}
+
+            def record_removed_events() -> None:
+                for session, (event, active_at) in events.items():
+                    if session not in self._last_events:
+                        cleared_events[session] = (event, active_at, self._gate.advance(session))
+
+            try:
+                return await self._whitelist.remove(umo, after_replace=record_removed_events)
+            except BaseException:
+                # 与设置页回滚同源：只恢复这次清掉、且未再次失效的会话资源。
+                for session, (event, active_at, generation) in cleared_events.items():
+                    if (
+                        self._gate.is_current(session, generation)
+                        and session_whitelisted(session, self.settings.whitelist)
+                        and session not in self._last_events
+                    ):
+                        self._coordinator.record_event(session, event, active_at)
+                        if session in images:
+                            self._coordinator.restore_images({session: images[session]})
+                        if session in delayed:
+                            self._scheduler.schedule_delayed_check(
+                                session,
+                                delay_sec=None,
+                                trigger=CheckTrigger.MESSAGE_DELAY,
+                                force=False,
+                                generation=generation,
+                            )
+                raise
+            finally:
+                for session, (_event, _active_at, generation) in cleared_events.items():
+                    if not session_whitelisted(
+                        session, self.settings.whitelist
+                    ) and self._gate.is_current(session, generation):
+                        self._gate.prune(session)
 
     async def _handle_inline_command(
         self, event: AstrMessageEvent, parsed: tuple[str, str]
@@ -709,7 +728,9 @@ class SelfInitiatedReplyPlugin(Star):
 
     def _cancel_delay_tasks(self) -> None:
         sessions = (
-            set(self._delay_tasks) | set(self._running_sessions) | set(self._running_check_tasks)
+            set(self._delay_tasks)
+            | set(self._gate.running_sessions_view)
+            | set(self._running_check_tasks)
         )
         for umo in sessions:
             self._coordinator.invalidate(umo, force_cancel=True)

@@ -146,8 +146,8 @@ async def test_settings_config_write_offloads_file_io_to_thread(tmp_path: Path) 
     """配置写盘的文件 IO 必须在工作线程执行，宿主同步留在事件循环。
 
     POST /config 与 /on|/off 都在 async 上下文写配置：JSON 落盘含 fsync，
-    在事件循环线程内执行会阻塞所有会话。宿主 save_config 的线程安全性未知，
-    故只有纯本插件的文件写进线程，宿主同步仍在循环内。
+    在事件循环线程内执行会阻塞所有会话。文件写进线程，宿主配置对象的
+    clear/update 留在循环内，避免其他协程读到半更新的对象。
     """
     models, _, storage = _load_storage_modules()
     threads: list[int] = []

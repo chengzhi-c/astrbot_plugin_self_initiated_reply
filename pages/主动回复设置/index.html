@@ -19,7 +19,7 @@
         try {
           var saved = localStorage.getItem("selfreply-theme");
           if (saved === "light" || saved === "dark") {
-            document.documentElement.setAttribute("data-theme", saved);
+            document.documentElement.setAttribute("data-selfreply-theme", saved);
           }
         } catch (e) {
           /* localStorage 不可用时跟随系统 */
@@ -581,7 +581,7 @@
                 id="skipAfterDirectCallInput"
                 data-config-key="skip_after_direct_call"
               />
-              <span>被点名后本批消息不再主动接话</span>
+              <span>被点名时优先完成普通回复</span>
             </label>
           </section>
 

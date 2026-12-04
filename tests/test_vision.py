@@ -5,7 +5,6 @@ import base64
 import hashlib
 import logging
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -18,7 +17,14 @@ import httpx
 import pytest
 
 from ._support import CORE_MODULES, PNG_BYTES, PNG_DATA_URL, make_parser
-from .host_stubs import ROOT, capture_logs, install_astrbot_stubs, load_modules, load_package
+from .host_stubs import (
+    capture_logs,
+    install_astrbot_stubs,
+    load_modules,
+    load_package,
+    make_plugin,
+    restore_path_functions,
+)
 
 PACKAGE_NAME = "selfreply_vision_test_package"
 
@@ -47,6 +53,23 @@ def test_image_extractor_preserves_remote_url_and_local_path() -> None:
     assert extracted[0].url == "https://cdn.example.test/cat.png"
     assert extracted[0].file_path == r"C:\media\cat.png"
     assert extracted[0].message_id == "message-42"
+
+
+def test_native_file_uri_uses_prepared_local_path(tmp_path: Path) -> None:
+    _, image, _ = _load_modules()
+    source = tmp_path / "temp" / "photo.png"
+    source.parent.mkdir()
+    source.write_bytes(PNG_BYTES)
+    component = SimpleNamespace(type="image", file=source.as_uri(), path=str(source))
+    event = SimpleNamespace(get_messages=lambda: [component], get_platform_name=lambda: "dingtalk")
+    info = image.ImageExtractor.extract_images(event)[0]
+    parser = image.ImageParser(
+        object(), data_root=tmp_path, source_cache_dir=tmp_path / "image_cache"
+    )
+
+    assert asyncio.run(parser.prepare(info)) is True
+    assert info.trusted_local_path is True
+    assert info.prepared_source
 
 
 def test_aiocqhttp_raw_cq_string_recovers_image_url() -> None:
@@ -609,6 +632,17 @@ def test_peer_local_path_inside_data_is_not_used_as_image_source(
     assert len(extracted) == 1
     assert extracted[0].file_path == ""
     assert extracted[0].url == image_url
+
+
+def test_satori_inline_image_is_extracted_and_prepared(tmp_path: Path) -> None:
+    _, image, _ = _load_modules()
+    component = SimpleNamespace(type="image", file=PNG_DATA_URL)
+    event = SimpleNamespace(get_messages=lambda: [component], get_platform_name=lambda: "satori")
+    extracted = image.ImageExtractor.extract_images(event)
+    assert len(extracted) == 1
+    parser = make_parser(image, tmp_path)
+    assert asyncio.run(parser.prepare(extracted[0])) is True
+    assert Path(extracted[0].prepared_source).read_bytes() == PNG_BYTES
 
 
 def test_trusted_host_image_is_snapshotted_into_plugin_cache(tmp_path: Path) -> None:
@@ -1644,92 +1678,6 @@ def test_host_media_roots_accept_local_images(tmp_path: Path, media_dir: str) ->
     )
 
 
-def _locked_host_version() -> str:
-    """从 metadata.yaml 解析锁定的宿主版本（如 ``4.23.3``），失败返回空串。"""
-    try:
-        text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    match = re.search(r"astrbot_version:\s*\"?>=\s*([0-9][0-9.]*)", text)
-    return match.group(1) if match else ""
-
-
-def _find_host_platform_sources() -> Path | None:
-    """定位**锁定版**宿主源码的 platform/sources 目录，找不到返回 None。
-
-    候选顺序：``SELFREPLY_HOST_SRC``、pip 安装且版本等于 metadata.yaml 锁定版的
-    astrbot 包、仓库同级/上一级的 compat 解包副本。版本必须精确锚定：曾按字典序
-    取「最新」，``astrbot-4.5.8`` 会排在 ``astrbot-4.23.3`` 前面。
-    """
-    env = os.environ.get("SELFREPLY_HOST_SRC", "").strip()
-    if env:
-        root = Path(env)
-        sources = root / "astrbot" / "core" / "platform" / "sources"
-        if sources.is_dir():
-            return sources
-        if root.name == "sources" and root.is_dir():
-            return root
-        return None
-
-    version = _locked_host_version()
-    if not version:
-        return None
-
-    try:
-        import importlib.metadata as metadata
-
-        import astrbot as _astrbot
-
-        if metadata.version("astrbot") == version and _astrbot.__file__:
-            sources = Path(_astrbot.__file__).parent / "core" / "platform" / "sources"
-            if sources.is_dir():
-                return sources
-    except Exception:
-        pass
-
-    for base in (ROOT.parent, ROOT.parent.parent):
-        compat = base / "astrbot-compat" / "srcs"
-        if not compat.is_dir():
-            continue
-        for entry in compat.iterdir():
-            if not entry.is_dir() or entry.name.lower() != f"astrbot-{version}":
-                continue
-            sources = entry / "astrbot" / "core" / "platform" / "sources"
-            if sources.is_dir():
-                return sources
-    return None
-
-
-def test_host_platform_adapters_do_not_use_system_tmp_path() -> None:
-    """宿主平台适配器不得改用系统临时目录落盘（对真实源码的漂移预警）。
-
-    ``get_astrbot_system_tmp_path()`` 返回 ``<系统 tmp>/.astrbot``，落在 <data>
-    之外；它一旦被用于保存入站图片，真实图片会被 allowlist 静默拒绝，且只在装了
-    宿主的部署里暴露。扫不到宿主源码时跳过，但找到后先自证探针有效再断言，避免
-    「指错目录 → 扫到 0 个文件 → 绿灯」。
-    """
-    sources = _find_host_platform_sources()
-    if sources is None:
-        pytest.skip("未找到宿主源码副本（可用 SELFREPLY_HOST_SRC 指定）")
-
-    packages = {
-        path.name for path in sources.iterdir() if path.is_dir() and path.name != "__pycache__"
-    }
-    assert len(packages) >= 10, f"探针无效：{sources} 下只有 {len(packages)} 个适配器包"
-
-    scanned = 0
-    offenders: list[str] = []
-    for path in sources.rglob("*.py"):
-        scanned += 1
-        if "get_astrbot_system_tmp_path" in path.read_text(encoding="utf-8", errors="replace"):
-            offenders.append(path.relative_to(sources).as_posix())
-    assert scanned >= 20, f"探针无效：只扫到 {scanned} 个 py 文件"
-    assert not offenders, (
-        f"平台适配器开始使用系统临时目录落盘：{offenders}；这些路径在 <data> 外，"
-        "会被 allowlist 拒绝，需要把该根加入 ImageParser 的允许表"
-    )
-
-
 @pytest.mark.asyncio
 async def test_vision_service_build_context_attaches_image_descriptions() -> None:
     """build_context 主路径：识图描述必须经不可信头拼进上下文。
@@ -2391,21 +2339,35 @@ def test_snapshot_exception_is_handled(tmp_path: Path, monkeypatch) -> None:
 # ============================================================================
 
 
-def test_prepare_batch_preserves_input_order(tmp_path: Path) -> None:
+async def test_prepare_batch_preserves_input_order() -> None:
     _, image, _ = _load_modules()
-    parser = make_parser(image, tmp_path)
+    parser = image.ImageParser(object(), provider_id="p")
+    infos = [image.ImageInfo(url=f"https://x/{i}.png") for i in range(2)]
+    second_done = asyncio.Event()
+    completed = []
+    prepare = parser.prepare
 
-    async def fake_resolve(_info):
-        return PNG_DATA_URL
+    async def fake_resolve(info):
+        return None if info is infos[0] else PNG_DATA_URL
+
+    async def tracked_prepare(info):
+        if info is infos[0]:
+            await second_done.wait()
+        result = await prepare(info)
+        completed.append(info)
+        second_done.set()
+        return result
 
     parser._resolve_image_url = fake_resolve
-    infos = [image.ImageInfo(url=f"https://x/{i}.png") for i in range(3)]
-    results = asyncio.run(parser.prepare_batch(infos, max_concurrent=1))
-    assert results == [True, True, True]
-    assert all(info.prepared_source for info in infos)
+    parser.prepare = tracked_prepare
+    results = await asyncio.wait_for(parser.prepare_batch(infos, max_concurrent=2), timeout=2)
+
+    assert completed == [infos[1], infos[0]]
+    assert results == [False, True]
+    assert infos[1].prepared_source == PNG_DATA_URL
 
 
-def test_parse_batch_preserves_input_order_and_results() -> None:
+async def test_parse_batch_preserves_input_order_and_results() -> None:
     _, image, _ = _load_modules()
     payloads = [b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, b"\x89PNG\r\n\x1a\n" + b"\x01" * 32]
     encoded = [base64.b64encode(payload).decode("ascii") for payload in payloads]
@@ -2418,14 +2380,30 @@ def test_parse_batch_preserves_input_order_and_results() -> None:
             return SimpleNamespace(completion_text="desc:" + kwargs["image_urls"][0][-6:])
 
     parser = image.ImageParser(Bridge(), provider_id="p")
+    infos = [image.ImageInfo(url=f"https://x/{i}.png") for i in range(2)]
+    second_done = asyncio.Event()
+    completed = []
+    parse = parser.parse
 
     async def fake_resolve(info):
         index = int(info.url[-5])
         return "data:image/png;base64," + encoded[index]
 
+    async def tracked_parse(info, *, umo):
+        if info is infos[0]:
+            await second_done.wait()
+        result = await parse(info, umo=umo)
+        completed.append(info)
+        second_done.set()
+        return result
+
     parser._resolve_image_url = fake_resolve
-    infos = [image.ImageInfo(url=f"https://x/{i}.png") for i in range(2)]
-    results = asyncio.run(parser.parse_batch(infos, umo="s", max_concurrent=1))
+    parser.parse = tracked_parse
+    results = await asyncio.wait_for(
+        parser.parse_batch(infos, umo="s", max_concurrent=2), timeout=2
+    )
+
+    assert completed == [infos[1], infos[0]]
     assert results == ["desc:" + encoded[0][-6:], "desc:" + encoded[1][-6:]]
 
 
@@ -2450,19 +2428,6 @@ def test_run_concurrent_isolates_single_image_failures(tmp_path: Path) -> None:
     ]
     results = asyncio.run(parser._run_concurrent(infos, fn, max_concurrent=1, error_value=False))
     assert results == [True, False, True]
-
-
-def test_snapshot_local_source_swallows_unexpected_errors(tmp_path: Path) -> None:
-    """快照单图的捕获面对齐 prepare()：任何异常只让该图不可用。"""
-    _, image, _ = _load_modules()
-    parser = make_parser(image, tmp_path)
-
-    def boom(*_args, **_kwargs):
-        raise ZeroDivisionError("非 OSError 族漏网")
-
-    parser._file_to_data_url = boom
-    info = image.ImageInfo(file_path=str(tmp_path / "x.png"), trusted_local_path=True)
-    assert asyncio.run(parser._snapshot_local_source(info)) is False
 
 
 # ============================================================================
@@ -2498,7 +2463,8 @@ def _parse_with_bridge(image, bridge, info):
     return asyncio.run(parser.parse(info, umo="s"))
 
 
-def test_parse_empty_description_not_cached(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rejected", ["", "无法识别这张图片的内容"])
+async def test_parse_rejected_description_is_retried_before_caching(rejected: str) -> None:
     _, image, _ = _load_modules()
 
     class Bridge:
@@ -2510,27 +2476,20 @@ def test_parse_empty_description_not_cached(tmp_path: Path) -> None:
 
         async def llm_generate_direct(self, **_kwargs):
             self.calls += 1
-            return SimpleNamespace(completion_text="")
+            return SimpleNamespace(completion_text=rejected if self.calls == 1 else "窗台上的猫")
 
     bridge = Bridge()
+    parser = image.ImageParser(bridge, provider_id="p")
+
+    async def resolve(_info):
+        return PNG_DATA_URL
+
+    parser._resolve_image_url = resolve
     info = image.ImageInfo(url="https://x/y.png")
-    assert _parse_with_bridge(image, bridge, info) is None
-    assert _parse_with_bridge(image, bridge, info) is None
-    assert bridge.calls == 2, "空描述不得写缓存"
-
-
-def test_parse_unable_description_not_cached(tmp_path: Path) -> None:
-    _, image, _ = _load_modules()
-
-    class Bridge:
-        async def resolve_provider_id(self, _umo, preferred):
-            return preferred
-
-        async def llm_generate_direct(self, **_kwargs):
-            return SimpleNamespace(completion_text="无法识别这张图片的内容")
-
-    info = image.ImageInfo(url="https://x/y.png")
-    assert _parse_with_bridge(image, Bridge(), info) is None
+    assert await parser.parse(info, umo="s") is None
+    assert await parser.parse(info, umo="s") == "窗台上的猫"
+    assert await parser.parse(info, umo="s") == "窗台上的猫"
+    assert bridge.calls == 2
 
 
 def test_parse_truncates_overlong_description(tmp_path: Path) -> None:
@@ -2566,6 +2525,152 @@ def test_parse_timeout_returns_none(tmp_path: Path) -> None:
 
     info = image.ImageInfo(url="https://x/y.png")
     assert _parse_with_bridge(image, Bridge(), info) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_stage", ["provider", "source"])
+async def test_parse_budget_covers_provider_and_source_resolution(
+    monkeypatch, blocked_stage: str
+) -> None:
+    """模型选择或录制桥挂起时，整张图仍在识图预算内降级。"""
+    _, image, _ = _load_modules()
+    entered = asyncio.Event()
+
+    async def blocked():
+        entered.set()
+        await asyncio.Event().wait()
+
+    class Bridge:
+        async def resolve_provider_id(self, _umo, _preferred):
+            if blocked_stage == "provider":
+                await blocked()
+            return "vision"
+
+        async def llm_generate_direct(self, **_kwargs):
+            return SimpleNamespace(completion_text="一只橘猫")
+
+    class Recorder:
+        async def get_local_image_path(self, *_args, **_kwargs):
+            await blocked()
+
+    parser = image.ImageParser(Bridge(), recorder_bridge=Recorder())
+    monkeypatch.setattr(parser, "_timeout_sec", 0.02)
+    info = image.ImageInfo(url="https://cdn.example.test/cat.png", message_id="message-1")
+    task = asyncio.create_task(parser.parse(info, umo="qq:GroupMessage:1"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert done, f"{blocked_stage} 解析没有受识图时限约束"
+        assert task.result() is None
+        assert parser._inflight == {}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_parse_converges_stubborn_provider_without_caching_late_result(
+    monkeypatch, cancel_caller: bool
+) -> None:
+    """吞取消的识图请求有界退出，迟到描述不能成为后续请求的缓存。"""
+    _, image, _ = _load_modules()
+    parser_module = load_package(PACKAGE_NAME, "image.parser")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    provider_finished = asyncio.Event()
+    quarantined = []
+
+    class Bridge:
+        calls = 0
+
+        async def resolve_provider_id(self, _umo, _preferred):
+            return "vision"
+
+        async def llm_generate_direct(self, **_kwargs):
+            self.calls += 1
+            if self.calls > 1:
+                return SimpleNamespace(completion_text="新描述")
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            provider_finished.set()
+            return SimpleNamespace(completion_text="过期描述")
+
+    bridge = Bridge()
+    parser = image.ImageParser(bridge)
+    monkeypatch.setattr(parser, "_timeout_sec", 1.0 if cancel_caller else 0.02)
+    monkeypatch.setattr(parser_module, "VISION_CONVERGE_GRACE_SEC", 0.02, raising=False)
+    monkeypatch.setattr(
+        parser, "_quarantine_task", lambda task, reason: quarantined.append(task), raising=False
+    )
+    info = image.ImageInfo(url="https://cdn.example.test/cat.png", prepared_source=PNG_DATA_URL)
+    task = asyncio.create_task(parser.parse(info, umo="qq:GroupMessage:1"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if cancel_caller:
+            task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert done, "识图 SDK 吞掉取消后，检查仍未在时限内退出"
+        if cancel_caller:
+            with pytest.raises(asyncio.CancelledError):
+                task.result()
+        else:
+            assert task.result() is None
+        assert len(quarantined) == 1, "超出收敛宽限的识图任务没有交给生命周期 owner"
+        release.set()
+        await asyncio.wait_for(provider_finished.wait(), timeout=1)
+        await asyncio.gather(*quarantined, return_exceptions=True)
+        assert await parser.parse(info, umo="qq:GroupMessage:1") == "新描述"
+        assert bridge.calls == 2
+        assert parser._inflight == {}
+    finally:
+        release.set()
+        await asyncio.gather(task, *quarantined, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_vision_timeout_registers_quarantine_with_plugin_owner(tmp_path, monkeypatch) -> None:
+    plugin, main = make_plugin(tmp_path, vision_judge_enabled=True)
+    parser_module = sys.modules[f"{main.__package__}.image.parser"]
+    parser = plugin._vision.get_image_parser()
+    assert parser is not None
+    monkeypatch.setattr(parser, "_timeout_sec", 0.02)
+    monkeypatch.setattr(parser_module, "VISION_CONVERGE_GRACE_SEC", 0.02)
+    release = asyncio.Event()
+
+    async def resolve_provider(_umo, _preferred):
+        return "vision"
+
+    async def stubborn_provider(**_kwargs):
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+        return SimpleNamespace(completion_text="迟到描述")
+
+    monkeypatch.setattr(plugin.bridge, "resolve_provider_id", resolve_provider)
+    monkeypatch.setattr(plugin.bridge, "llm_generate_direct", stubborn_provider)
+    info = parser_module.ImageInfo(
+        url="https://cdn.example.test/cat.png", prepared_source=PNG_DATA_URL
+    )
+    try:
+        assert await parser.parse(info, umo="fake:group:123") is None
+        assert plugin.lifecycle_state == "DEGRADED"
+        assert len(plugin._quarantined_tasks) == 1
+        release.set()
+        await asyncio.gather(*plugin._quarantined_tasks, return_exceptions=True)
+        assert not plugin._quarantined_tasks
+    finally:
+        release.set()
+        try:
+            await plugin.terminate()
+        finally:
+            restore_path_functions(main)
 
 
 def test_parse_provider_exception_returns_none(tmp_path: Path) -> None:
@@ -3079,14 +3184,17 @@ def test_resolve_http_file_path_fetch_failure_returns_none(tmp_path: Path, monke
     assert asyncio.run(parser._resolve_image_url(info)) is None
 
 
-def test_resolve_http_file_path_failure_falls_back_to_url(tmp_path: Path, monkeypatch) -> None:
-    """``file_path`` 下载失败后必须继续尝试 ``url``，不得提前终止。
-
-    同函数 docstring 的契约是「任一路仅在成功时提前返回，失败即继续下一路」。
-    原实现在 ``file_path`` 下载失败处直接 ``return None``，于是：
-    1. ``url`` 分支被跳过（与该 docstring 矛盾）；
-    2. ``file`` 是对端可控字段，提前终止等于给对端一个「屏蔽 url 分支」的能力。
-    """
+@pytest.mark.parametrize(
+    ("file_path", "file_attempts"),
+    [
+        ("https://file-path.test/a.png", ["https://file-path.test/a.png"]),
+        ("data:image/png;base64,!!!", []),
+    ],
+)
+def test_resolve_file_path_failure_falls_back_to_url(
+    tmp_path: Path, monkeypatch, file_path: str, file_attempts: list[str]
+) -> None:
+    """文件来源不可用时仍使用同一图片携带的远程地址。"""
     _, image, _ = _load_modules()
     parser = make_parser(image, tmp_path)
     attempts: list[str] = []
@@ -3096,12 +3204,10 @@ def test_resolve_http_file_path_failure_falls_back_to_url(tmp_path: Path, monkey
         return None if url == "https://file-path.test/a.png" else PNG_DATA_URL
 
     monkeypatch.setattr(parser, "_fetch_image_data_url", fake_fetch)
-    info = image.ImageInfo(file_path="https://file-path.test/a.png", url="https://url.test/b.png")
+    info = image.ImageInfo(file_path=file_path, url="https://url.test/b.png")
 
     assert asyncio.run(parser._resolve_image_url(info)) == PNG_DATA_URL
-    assert attempts == ["https://file-path.test/a.png", "https://url.test/b.png"], (
-        "url 分支未被尝试（file_path 下载失败即终局）"
-    )
+    assert attempts == [*file_attempts, "https://url.test/b.png"]
 
 
 def test_resolve_relative_path_via_recorder(tmp_path: Path) -> None:

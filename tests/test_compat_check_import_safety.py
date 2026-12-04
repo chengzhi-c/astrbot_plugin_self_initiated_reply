@@ -1,15 +1,4 @@
-"""compat_check 必须可被 import，且自有的临时目录生命周期必须闭合。
-
-脚本本体在模块级做进程级副作用（sys.path 注入 / chdir 临时目录 / 注册假包），
-而 tests/test_runtime_adapter.py 为取 EXPECTED_HANDLER_NAMES 而 import 它，
-副作用会改掉 pytest 进程的 cwd、并在宿主真包已装时用假包顶掉 sys.modules 里的
-同名条目。副作用因此收敛进 _bootstrap()，只由 __main__ 入口调用。
-
-自有临时目录（``_bootstrap`` 的 chdir 目标）同样由入口拥有：异常路径上
-**先恢复 cwd 再 rmtree**（Windows 上顺序反了会 PermissionError）。检查失败
-（抛错或非零退出码）与 _bootstrap 自身抛错的路径均需覆盖；成功路径的清理
-由 ``test_main_preserves_preexisting_*`` 两条用例顺带覆盖，不单独设例。
-"""
+"""兼容检查的进程状态恢复、资源清理和宿主工具检查。"""
 
 from __future__ import annotations
 
@@ -146,70 +135,31 @@ def test_bootstrap_failure_restores_cwd_and_removes_temp_dir(
     assert dict(sys.modules) == before_modules, "bootstrap 改写了 sys.modules"
 
 
-def test_bootstrap_creates_real_directory_and_chdirs(
+def test_main_preserves_existing_package_and_search_path(
     monkeypatch: pytest.MonkeyPatch,
     compat: ModuleType,
 ) -> None:
-    """反向守卫：bootstrap 真的建了目录并切进去（否则上面的删除断言是空转）。
-
-    替身不得伪造返回值，目录必须真实存在于磁盘上，Windows 上「cwd 在临时
-    目录里」才有可验证的语义。
-    """
-    _no_plugin_package(monkeypatch)
-    created = _instrumented_tempfile(monkeypatch, compat)
-    before_cwd = Path.cwd()
-
-    state = compat._bootstrap()
-    workdir = state.workdir
-
-    assert len(created) == 1, f"预期自建一个临时目录，实际：{created}"
-    assert workdir == created[0]
-    assert workdir.is_dir(), "bootstrap 必须在磁盘上真实建出目录"
-    assert Path.cwd() == workdir, f"cwd 未切到自有临时目录：{Path.cwd()}"
-    assert str(workdir).startswith(str(Path(tempfile.gettempdir())))
-    # 收尾自己来：调用方才拥有生命周期
-    compat._restore_process_state(before_cwd, state)
-    compat._discard_workdir(workdir)
-    assert not workdir.exists()
-    assert Path.cwd() == before_cwd
-
-
-def test_main_preserves_preexisting_plugin_package(
-    monkeypatch: pytest.MonkeyPatch,
-    compat: ModuleType,
-) -> None:
-    """真实插件包若调用前已在 sys.modules，入口不得把它当自有假包删除。"""
-    created = _instrumented_tempfile(monkeypatch, compat)
-    before_cwd = Path.cwd()
-    before_path = list(sys.path)
-    preexisting = ModuleType(PKG_NAME)
-    monkeypatch.setitem(sys.modules, PKG_NAME, preexisting)
-    monkeypatch.setattr(compat, "run_contract_checks", lambda: 0)
-
-    assert compat.main() == 0
-    assert not created[0].exists()
-    assert Path.cwd() == before_cwd
-    assert sys.path == before_path
-    assert sys.modules[PKG_NAME] is preexisting, "入口删除了调用前已经存在的插件包"
-
-
-def test_main_preserves_preexisting_repo_path(
-    monkeypatch: pytest.MonkeyPatch,
-    compat: ModuleType,
-) -> None:
-    """仓库根若调用前已在 sys.path，入口不得删掉调用方原有条目。"""
+    """运行检查后恢复工作目录，保留已有插件模块和搜索路径。"""
     created = _instrumented_tempfile(monkeypatch, compat)
     before_cwd = Path.cwd()
     root = str(ROOT)
     monkeypatch.setattr(sys, "path", [root, *(item for item in sys.path if item != root)])
     before_path = list(sys.path)
-    monkeypatch.setitem(sys.modules, PKG_NAME, ModuleType(PKG_NAME))
-    monkeypatch.setattr(compat, "run_contract_checks", lambda: 0)
+    existing_package = ModuleType(PKG_NAME)
+    monkeypatch.setitem(sys.modules, PKG_NAME, existing_package)
+
+    def checks() -> int:
+        assert Path.cwd() == created[0]
+        assert created[0].is_dir()
+        return 0
+
+    monkeypatch.setattr(compat, "run_contract_checks", checks)
 
     assert compat.main() == 0
     assert not created[0].exists()
     assert Path.cwd() == before_cwd
-    assert sys.path == before_path, "入口删除了调用前已经存在的仓库路径"
+    assert sys.path == before_path
+    assert sys.modules[PKG_NAME] is existing_package
 
 
 @pytest.mark.parametrize(

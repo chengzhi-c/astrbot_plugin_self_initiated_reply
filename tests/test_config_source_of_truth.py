@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-import ast
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,77 +39,87 @@ def test_fe_writable_keys_match_panel_surfaces() -> None:
     assert "patrol_inactive_after_sec" not in writable
 
 
-def _decision_prompt_value_keys() -> set[str]:
-    """AST 取 build_decision_prompt 里 values 字典的键（后端可注入的模板变量）。"""
-    tree = ast.parse((ROOT / "decision.py").read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "build_decision_prompt":
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "values" for t in sub.targets
-                ):
-                    assert isinstance(sub.value, ast.Dict)
-                    return {k.value for k in sub.value.keys if isinstance(k, ast.Constant)}
-    raise AssertionError("build_decision_prompt values dict not found")
-
-
-def test_prompt_preview_keys_are_injectable_variables() -> None:
-    """前端预览示例的每个变量名都必须是后端真会注入的键。
-
-    后端把 {latest_message} 改名而前端预览仍高亮旧名，用户看到的预览就与实际
-    发给模型的内容不符，这条把该漂移变红灯。方向是子集：后端新增键而前端暂不
-    预览只是不高亮（无害），前端多出后端没有的键才是误导。
-    """
-    form = (ROOT / "pages" / "主动回复设置" / "config-form.mjs").read_text(encoding="utf-8")
-    block = form.split("PROMPT_PREVIEW_VALUES = {", 1)[1].split("\n};", 1)[0]
-    preview_keys = set(re.findall(r"^\s*([a-z_]+):", block, re.M))
-    assert preview_keys, "PROMPT_PREVIEW_VALUES 解析为空"
-    injectable = _decision_prompt_value_keys()
-    extra = preview_keys - injectable
-    assert not extra, f"前端预览了后端不注入的变量：{sorted(extra)}"
-
-
-def _fe_whitelist_illegal_pattern() -> str:
-    text = (ROOT / "pages" / "主动回复设置" / "config-form.mjs").read_text(encoding="utf-8")
-    match = re.search(r"export const WHITELIST_ILLEGAL_RE = /(.+)/;", text)
-    assert match, "WHITELIST_ILLEGAL_RE not found"
-    io_text = (ROOT / "pages" / "主动回复设置" / "config-io.mjs").read_text(encoding="utf-8")
-    assert "WHITELIST_ILLEGAL_RE = /" not in io_text, (
-        "config-io.mjs must re-export WHITELIST_ILLEGAL_RE, not redefine it"
+def _run_form_js(source: str, payload):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("跨前后端行为测试需要 Node.js")
+    module = (ROOT / "pages" / "主动回复设置" / "config-form.mjs").as_uri()
+    script = (
+        f"import * as form from {json.dumps(module)};\n"
+        "import { readFileSync } from 'node:fs';\n"
+        "const input = JSON.parse(readFileSync(0, 'utf8'));\n"
+        f"console.log(JSON.stringify({source}));"
     )
-    return match.group(1)
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+async def test_documented_prompt_variables_render_in_preview_and_decision(tmp_path) -> None:
+    from .test_decision_maker import _make_decision, _state
+
+    html = (ROOT / "pages" / "主动回复设置" / "index.html").read_text(encoding="utf-8")
+    block = html.split('<dl class="variable-list">', 1)[1].split("</dl>", 1)[0]
+    keys = re.findall(r"<dt>\{([a-z_]+)\}</dt>", block)
+    assert keys, "帮助面板未列出提示词变量"
+    template = "\n".join(f"{{{key}}}" for key in keys)
+    preview = _run_form_js("form.renderPromptTemplateHtml(input)", template)
+    _, models, maker, *_ = _make_decision(tmp_path, {"decision_prompt_template": template})
+    state = _state(models, recent=[("user", "周末一起出门吗", 900.0)])
+
+    prompt = await maker.build_decision_prompt("qq:GroupMessage:1", state, "message_delay")
+
+    for key in keys:
+        assert f'title="变量 {{{key}}}"' in preview, f"预览未替换 {key}"
+        assert f"{{{key}}}" not in prompt, f"后端未替换 {key}"
 
 
 def test_frontend_whitelist_illegal_chars_match_backend() -> None:
-    """前端白名单非法字符集必须与 STRING_LIST_ILLEGAL_RE 判定同一批字符。"""
+    """同批输入实际经过页面校验与后端规范化，比较接受/拒绝结果。"""
     models = _models_module()
-    backend = models.STRING_LIST_ILLEGAL_RE
-    frontend = re.compile(_fe_whitelist_illegal_pattern())
-    probes = [chr(code) for code in range(32)] + ['"', "'", "\\", "ok", "qq:GroupMessage:1"]
-    drifted = [
-        probe for probe in probes if bool(backend.search(probe)) != bool(frontend.search(probe))
+    probes = [f"a{chr(code)}b" for code in range(32)] + [
+        'a"b',
+        "a'b",
+        "a\\b",
+        "ok",
+        "qq:GroupMessage:1",
+        "a,b",
+        "a，b",
     ]
-    assert not drifted, f"whitelist illegal charset drifted on {drifted!r}"
-    assert backend.search("has\ttab")
-    assert backend.search('has"quote')
-    assert frontend.search("has\ttab")
-    assert frontend.search("has'quote")
+    frontend = _run_form_js(
+        "input.map(value => form.validateWhitelistLines(value).length === 0)", probes
+    )
+    spec = models.CONFIG_SPEC_BY_KEY["whitelist_sessions"]
+    backend = []
+    for probe in probes:
+        try:
+            models.normalize_string_list(spec, [probe], mode="api")
+        except ValueError:
+            backend.append(False)
+        else:
+            backend.append(True)
+    drifted = [
+        probe for probe, front, back in zip(probes, frontend, backend, strict=True) if front != back
+    ]
+    assert not drifted, f"白名单前后端校验结果不同：{drifted!r}"
 
 
 def test_frontend_whitelist_max_count_matches_backend() -> None:
-    """前端 WHITELIST_MAX_COUNT 必须等于后端 MAX_WHITELIST_SIZE。
-
-    超限时前端只做计数警告、以后端截断/拒绝为准；阈值本身漂移则警告误报或漏报。
-    """
+    """白名单恰好达到后端容量时正常显示，超出时提示截断。"""
     models = _models_module()
-    form = (ROOT / "pages" / "主动回复设置" / "config-form.mjs").read_text(encoding="utf-8")
-    # 不锚 ``export``：该常量只在 config-form.mjs 内部使用，是否对外暴露与本守卫
-    # 要守的「前端上限 == 后端上限」无关，锚它会让一次纯可见性收敛误报漂移。
-    match = re.search(r"(?:export )?const WHITELIST_MAX_COUNT = (\d+);", form)
-    assert match, "WHITELIST_MAX_COUNT not found"
-    assert int(match.group(1)) == models.MAX_WHITELIST_SIZE, (
-        f"前后端白名单上限漂移：前端 {match.group(1)}，后端 {models.MAX_WHITELIST_SIZE}"
+    limit = models.MAX_WHITELIST_SIZE
+    inputs = ["\n".join(f"session-{i}" for i in range(count)) for count in (limit, limit + 1)]
+    at_limit, over_limit = _run_form_js(
+        "input.map(value => form.summarizeWhitelist(value))", inputs
     )
+    assert "超过" not in at_limit
+    assert f"超过 {limit} 条上限" in over_limit
 
 
 def _webapi_module():
@@ -270,32 +284,14 @@ def test_frontend_enum_options_match_panel_specs() -> None:
 
 
 def test_frontend_whitelist_item_maxlen_matches_backend() -> None:
-    """前端白名单单条长度上限必须等于后端 MAX_STRING_LIST_ITEM_LEN。
-
-    条数上限与非法字符集都有守卫，唯独单条长度没有：后端调大后前端仍按旧值
-    报错，用户看到「超出 200 字符上限」而后端其实接受。
-    """
+    """前后端在相同条目长度上接受或拒绝输入。"""
     models = _models_module()
-    form = (ROOT / "pages" / "主动回复设置" / "config-form.mjs").read_text(encoding="utf-8")
-    match = re.search(r"const WHITELIST_ITEM_MAX_LEN = (\d+);", form)
-    assert match, "WHITELIST_ITEM_MAX_LEN not found"
-    assert int(match.group(1)) == models.MAX_STRING_LIST_ITEM_LEN, (
-        f"前后端白名单单条长度漂移：前端 {match.group(1)}，后端 {models.MAX_STRING_LIST_ITEM_LEN}"
-    )
-
-
-def test_frontend_prompt_variable_help_matches_injectable_keys() -> None:
-    """HTML 帮助面板列出的变量名必须都是后端真会注入的键。
-
-    预览示例那份已有守卫（``test_prompt_preview_keys_are_injectable_variables``），
-    帮助面板那份此前孤立：后端删掉一个变量后面板仍教用户写它，而预览会停用
-    高亮，两处对同一事实给出矛盾答案。
-    """
-    html = (ROOT / "pages" / "主动回复设置" / "index.html").read_text(encoding="utf-8")
-    block = html.split('<dl class="variable-list">', 1)[1].split("</dl>", 1)[0]
-    documented = set(re.findall(r"<dt>\{([a-z_]+)\}</dt>", block))
-    assert documented, "variable-list 里解析不到变量名"
-
-    injectable = _decision_prompt_value_keys()
-    extra = documented - injectable
-    assert not extra, f"帮助面板列出了后端不注入的变量：{sorted(extra)}"
+    limit = models.MAX_STRING_LIST_ITEM_LEN
+    inputs = ["s" * length for length in (limit, limit + 1)]
+    assert _run_form_js(
+        "input.map(value => form.validateWhitelistLines(value).length === 0)", inputs
+    ) == [True, False]
+    spec = models.CONFIG_SPEC_BY_KEY["whitelist_sessions"]
+    assert models.normalize_string_list(spec, [inputs[0]], mode="api") == [inputs[0]]
+    with pytest.raises(ValueError, match="条目过长"):
+        models.normalize_string_list(spec, [inputs[1]], mode="api")

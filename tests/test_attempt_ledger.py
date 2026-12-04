@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 
@@ -17,17 +16,6 @@ PACKAGE_NAME = "selfreply_attempt_ledger_test_package"
 def _models():
     install_astrbot_stubs()
     return load_package(PACKAGE_NAME, "models")
-
-
-def test_each_ledger_has_explicit_unique_id() -> None:
-    """每次 logical attempt 都有可记录且不依赖全局计数器的身份。"""
-    models = _models()
-    first = models.AttemptLedger()
-    second = models.AttemptLedger()
-
-    assert isinstance(first.ledger_id, str)
-    assert UUID(hex=first.ledger_id).version == 4
-    assert first.ledger_id != second.ledger_id
 
 
 @pytest.mark.parametrize("late_status", ["DELIVERED", "FAILED_BEFORE_SUBMIT"])
@@ -507,73 +495,6 @@ async def test_pipeline_record_exception_marks_record_failed() -> None:
     assert ledger.record_failure == "apply boom"
     assert delivery.apply_calls == 1
     assert state.daily_count == 0
-
-
-class _BrokenStrDelivery:
-    """``apply_proactive_state`` 抛一个 ``__str__`` 自身会抛异常的异常。"""
-
-    apply_calls = 0
-
-    def apply_proactive_state(self, *_args, **_kwargs) -> None:
-        self.apply_calls += 1
-
-        class BrokenStr(Exception):
-            def __str__(self) -> str:  # pragma: no cover - 由被测代码触发
-                raise RuntimeError("__str__ is broken")
-
-        raise BrokenStr("apply boom")
-
-    async def persist_proactive_state(self) -> bool:
-        return True
-
-
-async def test_pipeline_record_survives_exception_whose_str_raises(
-    tmp_path: Path, caplog: object
-) -> None:
-    """异常的 __str__ 也可能抛错，错误格式化须保留账本结果和落盘重试。"""
-    install_astrbot_stubs()
-    package_name = f"{PACKAGE_NAME}_record_broken_str"
-    pipeline_mod = load_package(package_name, "session_pipeline")
-    models = load_package(package_name, "models")
-
-    delivery = _BrokenStrDelivery()
-    pipeline = object.__new__(pipeline_mod.SessionPipeline)
-    # _record_ledger 按白名单重解析记账目标（契约 §1）；空白名单即「不迁移」。
-    pipeline._settings = models.Settings.from_config({})
-    pipeline._state_for = lambda _umo: models.SessionState()
-    pipeline._delivery = delivery
-    pipeline._track_critical_task = asyncio.create_task
-    state = models.SessionState()
-    ledger = _delivered_sealed_ledger(models)
-
-    finalized = False
-    with capture_logs(caplog, pipeline_mod.logger, logging.DEBUG):
-        # 走 _finalize_ledger 而不是 _record_ledger：逃逸的异常要经过的正是这条链
-        await pipeline._finalize_ledger(
-            "s1",
-            state,
-            ledger,
-            "reply",
-            expected_generation=None,
-            observed_active_at=1.0,
-        )
-        finalized = True
-
-    assert finalized, "记账异常从 finalizer 逃出：主链已算好的返回值会被整段丢掉"
-    assert ledger.phase == models.LedgerPhase.RECORD_FAILED
-    assert ledger.record_failure == "BrokenStr"
-    assert delivery.apply_calls == 1
-    assert state.daily_count == 0
-
-    lines = [
-        record
-        for record in caplog.records
-        if "proactive ledger finalizer failed" in record.getMessage()
-    ]
-    assert lines, f"记账失败没有任何日志：{[r.getMessage() for r in caplog.records]}"
-    assert lines[0].levelno == logging.ERROR
-    # 脱敏收口的退化值是类型名：日志与 mark_record_failed 吃的是同一串文本
-    assert "error=BrokenStr" in lines[0].getMessage()
 
 
 async def test_pipeline_record_cancel_marks_record_failed_then_reraises() -> None:

@@ -261,7 +261,8 @@ class ImageExtractor:
                     raw_component=raw_component,
                 )
                 raw_url = _component_value(component, "url")
-                normalized_file = _component_value(component, "file", "path", "local_path")
+                # fromFileSystem 同时给出 file URI 和可读的本地 path。
+                normalized_file = _component_value(component, "path", "local_path", "file")
                 # Only a non-mapping, normalized AstrBot component may mark an
                 # absolute local source as host-trusted. Raw mappings can carry
                 # user/platform data and remain untrusted by default.
@@ -293,8 +294,8 @@ class ImageExtractor:
                         if not raw_file:
                             raw_file = raw_url
                         raw_url = ""
-                if platform_name in _PEER_FILE_PATH_PLATFORMS:
-                    # OneBot file and Satori src values are peer-controlled, not host temp files.
+                if platform_name in _PEER_FILE_PATH_PLATFORMS and url_scheme(raw_file) != "data":
+                    # 对端路径不属于宿主临时文件；内联图片交解析器验证。
                     raw_file = ""
                 if not raw_url and not raw_file:
                     continue

@@ -6,6 +6,8 @@ import json
 import logging
 from pathlib import Path
 
+import pytest
+
 from .host_stubs import capture_logs, load_modules, messages_at_least
 
 PACKAGE_NAME = "selfreply_migrations_package"
@@ -194,3 +196,40 @@ def test_migratable_legacy_key_stays_silent(tmp_path: Path, caplog: object) -> N
     assert set(sessions) == {CANONICAL_UMO}, f"应迁移到完整 UMO：{set(sessions)}"
     warnings = messages_at_least(logs, logging.WARNING)
     assert not any("cannot be migrated" in message for message in warnings), warnings
+
+
+@pytest.mark.parametrize("version", [3, 5])
+@pytest.mark.parametrize("move_fails", [False, True])
+def test_version_backup_preserves_ambiguous_sessions_without_blocking_saves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int, move_fails: bool
+) -> None:
+    _, _, storage = _load_modules()
+    path = tmp_path / "state.json"
+    original = {
+        "version": version,
+        "sessions": {
+            LEGACY_GROUP_ID: {"daily_count": 9, "recent": [{"text": "旧历史"}]},
+            "telegram:GroupMessage:123456": {"daily_count": 4},
+        },
+    }
+    path.write_text(json.dumps(original), encoding="utf-8")
+    if move_fails:
+        replace = storage.replace_with_retry
+
+        def deny_source_move(source, target, **kwargs):
+            if source == path:
+                raise PermissionError("source cannot be moved")
+            return replace(source, target, **kwargs)
+
+        monkeypatch.setattr(storage, "replace_with_retry", deny_source_move)
+
+    sessions = storage.load_sessions(path, {CANONICAL_UMO}, 20)
+    sessions[CANONICAL_UMO].daily_count = 1
+    payload = storage.build_sessions_payload(sessions, {CANONICAL_UMO}, 20)
+
+    assert storage.write_json_atomic(path, payload)
+    restored = storage.load_sessions(path, {CANONICAL_UMO}, 20)
+    assert restored[CANONICAL_UMO].daily_count == 1
+    backups = list(tmp_path.glob("state.json.*-*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8")) == original

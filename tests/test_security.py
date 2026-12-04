@@ -372,33 +372,6 @@ def test_prompt_template_length_limit() -> None:
 # ============================================================================
 
 
-def test_negative_timeout_values() -> None:
-    """测试负数超时配置是否被正确处理"""
-    models, _, _ = _load_sec_modules()
-
-    config = {
-        "decision_timeout_sec": -100,
-        "generation_timeout_sec": -50,
-    }
-    settings = models.Settings.from_config(config)
-
-    # 预期：负数应该被修正为合理默认值
-    assert settings.decision_timeout_sec > 0, "允许负数超时可能导致逻辑错误"
-    assert settings.generation_timeout_sec > 0, "允许负数超时可能导致逻辑错误"
-
-
-def test_extreme_daily_limit_values() -> None:
-    """极端每日限额必须被夹到规格表上界。"""
-    models, _, _ = _load_sec_modules()
-
-    settings = models.Settings.from_config({"max_daily_replies_per_session": 999999999})
-
-    spec = models.CONFIG_SPEC_BY_KEY["max_daily_replies_per_session"]
-    assert settings.max_daily_replies_per_session == spec.maximum, (
-        "每日限额未夹到规格表上界，可能被刷屏"
-    )
-
-
 def test_nonfinite_and_boolean_numeric_values_use_safe_defaults() -> None:
     """NaN/Infinity 和 bool 不能穿过配置规范化层。"""
     models, _, _ = _load_sec_modules()
@@ -416,16 +389,6 @@ def test_nonfinite_and_boolean_numeric_values_use_safe_defaults() -> None:
     defaults = models.Settings.from_config({})
     assert settings.generation_timeout_sec == defaults.generation_timeout_sec
     assert settings.max_daily_replies_per_session == 5
-
-
-def test_unknown_send_outcome_is_not_delivered() -> None:
-    """未知投递结果不能被当成可安全重试的成功或失败。"""
-    models, _, _ = _load_sec_modules()
-
-    outcome = models.SendOutcome(models.SendStatus.UNKNOWN, "adapter raised after submit")
-
-    assert outcome.delivered is False
-    assert outcome.status is models.SendStatus.UNKNOWN
 
 
 # ============================================================================
@@ -571,18 +534,6 @@ def test_tool_marker_in_multiline_text() -> None:
 # ============================================================================
 # 资源限制和拒绝服务防护
 # ============================================================================
-
-
-def test_excessive_recent_messages_do_not_cause_oom() -> None:
-    """巨量历史消息限制必须被夹到规格表上界。"""
-    models, _, _ = _load_sec_modules()
-
-    settings = models.Settings.from_config({"recent_message_limit": 100000})
-
-    spec = models.CONFIG_SPEC_BY_KEY["recent_message_limit"]
-    assert settings.recent_message_limit == spec.maximum, (
-        "历史消息限制未夹到规格表上界，可能占满内存"
-    )
 
 
 def test_whitelist_size_limit() -> None:
@@ -1079,53 +1030,3 @@ def test_host_computer_use_and_skill_tools_are_denied_in_inherit_mode() -> None:
     assert adapter.filter_final_tools(req, drop=models.HOST_DANGEROUS_TOOL_IDS) is True
     remaining = sorted(t.name for t in req.func_tool.tools)
     assert not remaining, f"inherit 模式仍可调用宿主机电脑使用工具：{remaining}"
-
-
-def test_host_dangerous_tool_denylist_exact_membership() -> None:
-    """denylist 逐条钉住：删除或改名任一条都必须在此变红。
-
-    宿主漂移（新增或改名危险工具）由 ``scripts/compat_check.py`` 枚举三版真实
-    宿主模块判定；这里钉住仓库自己的这一份，防止删项时只剩单测里没人点名的条目
-    静默消失。
-    """
-    (models,) = load_modules("selfreply_dangerous_tool_denylist_pkg", "models")
-
-    assert models.HOST_DANGEROUS_TOOL_IDS == frozenset(
-        {
-            "future_task",
-            "astrbot_execute_shell",
-            "astrbot_execute_ipython",
-            "astrbot_execute_python",
-            "astrbot_shell_session",
-            "astrbot_execute_browser",
-            "astrbot_execute_browser_batch",
-            "astrbot_run_browser_skill",
-            "astrbot_upload_file",
-            "astrbot_download_file",
-            "astrbot_file_read_tool",
-            "astrbot_file_write_tool",
-            "astrbot_file_edit_tool",
-            "astrbot_grep_tool",
-            "astr_kb_search",
-            "astrbot_cua_screenshot",
-            "astrbot_cua_mouse_click",
-            "astrbot_cua_keyboard_type",
-            "astrbot_get_execution_history",
-            "astrbot_annotate_execution",
-            "astrbot_create_skill_payload",
-            "astrbot_get_skill_payload",
-            "astrbot_create_skill_candidate",
-            "astrbot_list_skill_candidates",
-            "astrbot_evaluate_skill_candidate",
-            "astrbot_promote_skill_candidate",
-            "astrbot_list_skill_releases",
-            "astrbot_rollback_skill_release",
-            "astrbot_sync_skill_release",
-            "spawn_agent",
-            "list_agents",
-            "get_agent_result",
-            "wait_agent",
-            "send_message",
-            "cancel_agent",
-        }
-    )

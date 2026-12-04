@@ -301,11 +301,13 @@ async function loadAll({ force = false } = {}) {
 	loadInFlight = true;
 	try {
 		// 同时发起读取，让编辑检查覆盖刷新开始后的整个等待窗口。
-		const [applied] = await Promise.all([
+		const [configResult] = await Promise.allSettled([
 			configIo.loadConfig({ force }),
 			loadProviders(),
 		]);
-		return applied;
+		// 两项读取都收尾后再呈现配置错误，避免迟到的列表提示覆盖失败原因。
+		if (configResult.status === "rejected") throw configResult.reason;
+		return configResult.value;
 	} finally {
 		loadInFlight = false;
 	}

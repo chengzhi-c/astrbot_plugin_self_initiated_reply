@@ -280,7 +280,7 @@ for (const variant of [
     await page.setViewportSize(variant.viewport);
     await installBridge(page, { theme: variant.theme });
     const errors = await openPage(page);
-    await expect(page.locator("html")).toHaveAttribute("data-theme", variant.theme);
+    await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", variant.theme);
     await expect(page.locator("#configForm")).not.toHaveAttribute("inert", "");
     await expectNoHorizontalOverflow(page);
     if (variant.viewport.width <= 720) {
@@ -309,14 +309,14 @@ test("an unknown save state remains recoverable without replaying the write", as
   // 四个保存入口都被禁用：焦点必须落到下一步唯一可做的刷新按钮，而不是 body。
   await expect(page.locator("#refreshBtn")).toBeFocused();
   // 超时时并不知道写没写进去：侧栏不能断言「保存失败」。
-  await expect(page.locator("#navSaveState")).toHaveText("状态未知");
+  await expect(page.locator("#navSaveState")).toHaveText("待刷新");
   // unknown 借用 error 的红样式：没有这一档就只剩默认色。
   await expect(page.locator("#configSaveState")).toHaveClass(/is-error/);
   // 顶栏保存入口持续红边；改字也不能把「状态未知」盖成「有未保存改动」。
   await expect(page.locator("#saveTopBtn")).toHaveClass(/is-failed/);
   await page.locator("#messageDelayInput").fill("80");
   await expect(page.locator("#configSaveState")).toHaveText("保存状态未知");
-  await expect(page.locator("#navSaveState")).toHaveText("状态未知");
+  await expect(page.locator("#navSaveState")).toHaveText("待刷新");
   await expect(page.locator("#configForm")).not.toHaveAttribute("inert", "");
   await expect(page.locator("#saveTopBtn")).toBeDisabled();
 
@@ -324,7 +324,7 @@ test("an unknown save state remains recoverable without replaying the write", as
   await page.locator("#refreshBtn").click();
   await page.locator("#refreshBtn").click();
   await expect(page.locator("#configSaveState")).toHaveText("");
-  await expect(page.locator("#navSaveState")).not.toHaveText("状态未知");
+  await expect(page.locator("#navSaveState")).not.toHaveText("待刷新");
   await expect(page.locator("#saveTopBtn")).not.toHaveClass(/is-failed/);
 
   await page.waitForTimeout(80);
@@ -468,9 +468,9 @@ test("a stale write asks for a refresh and focuses the refresh affordance", asyn
   await page.locator("#messageDelayInput").fill("75");
   await page.locator("#saveTopBtn").click();
   await expect(page.locator("#toast")).toContainText("刷新配置后重试");
-  await expect(page.locator("#configSaveState")).toHaveText("保存状态未知");
+  await expect(page.locator("#configSaveState")).toHaveText("配置有更新，请刷新");
   await expect(page.locator("#configSaveState")).toHaveClass(/is-error/);
-  await expect(page.locator("#navSaveState")).toHaveText("状态未知");
+  await expect(page.locator("#navSaveState")).toHaveText("待刷新");
   await expect(page.locator("#refreshBtn")).toBeFocused();
   expect(errors).toEqual([]);
 });
@@ -1024,16 +1024,18 @@ test("dim and bold switches expose their pressed state", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("the whitelist text action keeps a usable touch target", async ({ page }) => {
+test("the whitelist text action stays compact and usable at both widths", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await installBridge(page);
   const errors = await openPage(page);
   const desktop = await page.locator("#formatWhitelistBtn").boundingBox();
   expect(desktop.height, `桌面高度 ${desktop.height}px`).toBeGreaterThanOrEqual(24);
+  expect(desktop.height, `桌面高度 ${desktop.height}px`).toBeLessThanOrEqual(32);
 
   await page.setViewportSize({ width: 360, height: 800 });
   const narrow = await page.locator("#formatWhitelistBtn").boundingBox();
-  expect(narrow.height, `窄屏高度 ${narrow.height}px`).toBeGreaterThanOrEqual(44);
+  expect(narrow.height, `窄屏高度 ${narrow.height}px`).toBeGreaterThanOrEqual(24);
+  expect(narrow.height, `窄屏高度 ${narrow.height}px`).toBeLessThanOrEqual(36);
   expect(errors).toEqual([]);
 });
 
@@ -1041,22 +1043,17 @@ test("folding panels keep their titles in the document outline", async ({ page }
   // 折叠分区标题原为 span，文档大纲里缺这两项，读屏的标题跳转找不到它们。
   await installBridge(page);
   const errors = await openPage(page);
-  const outline = await page.evaluate(() =>
-    Array.from(document.querySelectorAll("h1, h2")).map((el) => ({
-      tag: el.tagName,
-      text: el.textContent.replace(/\s+/g, " ").trim(),
-    })),
+  const titles = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("h1, h2")).map((el) =>
+      el.textContent.replace(/\s+/g, " ").trim(),
+    ),
   );
-  const titles = outline.map((item) => item.text);
   expect(titles).toContain("运行边界");
   expect(titles).toContain("图片识别");
-  expect(outline.every((item) => item.tag === "H2" || item.tag === "H1")).toBe(true);
   expect(errors).toEqual([]);
 });
 
 test("vision provider fields lay out on one row like the judge field", async ({ page }) => {
-  // 包裹层补上后，select 与实际接到的按钮必须同排；
-  // 手动输入框在包裹层外，切到手动模式时按钮不能跟着消失。
   await page.setViewportSize({ width: 1440, height: 1000 });
   await installBridge(page, { config: { vision_main_enabled: true } });
   const errors = await openPage(page);
@@ -1064,24 +1061,17 @@ test("vision provider fields lay out on one row like the judge field", async ({ 
     const details = el.closest("details");
     if (details) details.open = true;
   });
-  const rows = await page.evaluate(() => {
-    const field = document.querySelector('[data-config-key="vision_provider_id"]');
+  const measureRow = () => page.evaluate(() => {
     const select = document.getElementById("visionProviderSelect");
     const button = document.getElementById("visionProviderManualBtn");
-    const wrap = select.parentElement;
     return {
-      sameWrapper: button.parentElement === wrap,
-      wrapperClass: wrap.className,
-      gridColumns: getComputedStyle(wrap).gridTemplateColumns.split(" ").length,
       selectBottom: select.getBoundingClientRect().bottom,
       buttonTop: button.getBoundingClientRect().top,
-      inputHidden: document.getElementById("visionProviderInput").hidden,
-      fieldTop: field.getBoundingClientRect().top,
     };
   });
-  expect(rows.sameWrapper, "select 与按钮不在同一个 .provider-control 里").toBe(true);
-  expect(rows.wrapperClass).toContain("provider-control");
-  expect(rows.gridColumns, "包裹层不是两列横排").toBe(2);
+  await expect(page.locator("#visionProviderSelect")).toBeVisible();
+  await expect(page.locator("#visionProviderManualBtn")).toBeVisible();
+  const rows = await measureRow();
   expect(rows.buttonTop).toBeLessThan(rows.selectBottom);
 
   await page.locator("#visionProviderManualBtn").click();
@@ -1092,55 +1082,23 @@ test("vision provider fields lay out on one row like the judge field", async ({ 
     "true",
   );
 
-  // 手动输入时 Provider 控件使用单行布局，避免按钮被拉成整行。
   await page.locator("#visionJudgeProviderManualBtn").click();
-  const manual = await page.evaluate(() => {
-    const measure = (fieldId, buttonId) => {
-      const field = document.getElementById(fieldId);
-      const button = document.getElementById(buttonId);
-      return {
-        hasManualClass: field.classList.contains("manual"),
-        columns: getComputedStyle(field.querySelector(".provider-control"))
-          .gridTemplateColumns,
-        buttonWidth: Math.round(button.getBoundingClientRect().width),
-      };
-    };
-    return {
-      vision: measure("visionProviderField", "visionProviderManualBtn"),
-      visionJudge: measure(
-        "visionJudgeProviderField",
-        "visionJudgeProviderManualBtn",
-      ),
-    };
-  });
-  for (const [label, state] of Object.entries(manual)) {
-    expect(state.hasManualClass, `${label} 容器未挂 manual 类`).toBe(true);
-    expect(
-      state.columns.trim().split(/\s+/).length,
-      `${label} 手动态仍是两列：${state.columns}`,
-    ).toBe(1);
-    expect(
-      state.buttonWidth,
-      `${label} 手动按钮被拉成整行宽：${state.buttonWidth}px`,
-    ).toBeLessThan(100);
+  for (const id of ["visionProviderManualBtn", "visionJudgeProviderManualBtn"]) {
+    const button = page.locator(`#${id}`);
+    await expect(button).toBeVisible();
+    const width = await button.evaluate((el) => el.getBoundingClientRect().width);
+    expect(width, `${id} 手动按钮被拉成整行宽：${width}px`).toBeLessThan(100);
   }
 
-  // 切回列表态恢复两列，避免手动布局规则残留。
   await page.locator("#visionProviderManualBtn").click();
   await expect(page.locator("#visionProviderManualBtn")).toHaveAttribute(
     "aria-expanded",
     "false",
   );
-  const restored = await page.evaluate(() => {
-    const field = document.getElementById("visionProviderField");
-    return {
-      hasManualClass: field.classList.contains("manual"),
-      columns: getComputedStyle(field.querySelector(".provider-control"))
-        .gridTemplateColumns,
-    };
-  });
-  expect(restored.hasManualClass).toBe(false);
-  expect(restored.columns.trim().split(/\s+/).length).toBe(2);
+  await expect(page.locator("#visionProviderInput")).toBeHidden();
+  await expect(page.locator("#visionProviderSelect")).toBeVisible();
+  const restored = await measureRow();
+  expect(restored.buttonTop).toBeLessThan(restored.selectBottom);
 
   expect(errors).toEqual([]);
 });
@@ -1308,8 +1266,38 @@ test("prompt preview escapes HTML and theme choice persists", async ({ page }) =
   expect(await page.evaluate(() => window.__xss)).toBeUndefined();
 
   await page.locator("#themeToggle").click();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "dark");
   expect(await page.evaluate(() => localStorage.getItem("selfreply-theme"))).toBe("dark");
+  expect(errors).toEqual([]);
+});
+
+test("theme colors follow the user's choice after host bridge updates", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await installBridge(page, { theme: "light" });
+  const errors = await openPage(page);
+  const applyHostTheme = (theme) => page.evaluate((value) => {
+    // AstrBot 4.30.3 的桥接脚本同时设置共享属性与行内 color-scheme。
+    document.documentElement.setAttribute("data-theme", value);
+    document.documentElement.style.setProperty("color-scheme", value);
+  }, theme);
+  const background = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+
+  await applyHostTheme("light");
+  await page.locator("#themeToggle").click();
+  await expect.poll(background).toBe("rgb(14, 11, 8)");
+  await applyHostTheme("light");
+  await expect.poll(background).toBe("rgb(14, 11, 8)");
+
+  await page.locator("#themeToggle").click();
+  await expect(page.locator("#themeToggle .theme-label")).toHaveText("跟随系统");
+  await expect.poll(background).toBe("rgb(240, 242, 247)");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect.poll(background).toBe("rgb(14, 11, 8)");
+
+  await page.locator("#themeToggle").click();
+  await applyHostTheme("dark");
+  await expect.poll(background).toBe("rgb(240, 242, 247)");
+  expect(await page.evaluate(() => localStorage.getItem("selfreply-theme"))).toBe("light");
   expect(errors).toEqual([]);
 });
 
@@ -1370,10 +1358,10 @@ test("late theme prefs do not overwrite a theme click already made", async ({ pa
   const errors = await openPage(page);
   await expect.poll(() => page.evaluate(() => typeof window.__resolveTheme)).toBe("function");
   await page.locator("#themeToggle").click();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "light");
   await page.evaluate(() => window.__resolveTheme());
   await page.waitForTimeout(80);
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "light");
   expect(await page.evaluate(() => localStorage.getItem("selfreply-theme"))).toBe("light");
   expect(errors).toEqual([]);
 });
@@ -1383,7 +1371,7 @@ test("two quick theme clicks land in click order, not arrival order", async ({ p
   await page.setViewportSize({ width: 1440, height: 1000 });
   await installBridge(page, { theme: "light", themePostPending: true });
   const errors = await openPage(page);
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "light");
 
   await page.locator("#themeToggle").click();
   await expect
@@ -1391,7 +1379,7 @@ test("two quick theme clicks land in click order, not arrival order", async ({ p
     .toBe("function");
   // 首笔仍在途时再点一次：light → dark → auto，最后一次意图是跟随系统。
   await page.locator("#themeToggle").click();
-  expect(await page.evaluate(() => document.documentElement.hasAttribute("data-theme"))).toBe(
+  expect(await page.evaluate(() => document.documentElement.hasAttribute("data-selfreply-theme"))).toBe(
     false,
   );
 
@@ -1414,7 +1402,7 @@ test("dim and bold clicks never submit the theme field", async ({ page }) => {
   await expect(page.locator("html")).toHaveClass(/dimmed/);
   // GET ui/theme 仍在途：此刻 currentTheme() 为 auto，正是缺陷触发窗口。
   expect(
-    await page.evaluate(() => document.documentElement.hasAttribute("data-theme")),
+    await page.evaluate(() => document.documentElement.hasAttribute("data-selfreply-theme")),
   ).toBe(false);
   await page.evaluate(() => window.__resolveTheme());
   await page.waitForTimeout(80);
@@ -1430,7 +1418,7 @@ test("dim and bold clicks never submit the theme field", async ({ page }) => {
     expect("theme" in body).toBe(false);
   }
   // 服务端迟到的 dark 仍应生效（用户没点过主题，不得被当成 auto 覆盖）。
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "dark");
   expect(errors).toEqual([]);
 });
 
@@ -1499,9 +1487,9 @@ test("the theme toggle names each of the three theme states in the label", async
       "aria-label",
       expectation.aria,
     );
-    // data-theme 与标签同源：属性正确而标签滞后说明两条路径分叉了。
+    // data-selfreply-theme 与标签同源：属性正确而标签滞后说明两条路径分叉了。
     const attribute = await page.evaluate(() =>
-      document.documentElement.getAttribute("data-theme"),
+      document.documentElement.getAttribute("data-selfreply-theme"),
     );
     expect(attribute).toBe(expectation.theme === "auto" ? null : expectation.theme);
   }
@@ -1521,10 +1509,10 @@ test("the theme toggle still submits the theme field", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await installBridge(page, { theme: "dark", dim: false, bold: false });
   const errors = await openPage(page);
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-selfreply-theme", "dark");
   await page.locator("#themeToggle").click();
   // THEME_CYCLE = auto/light/dark：dark 的下一档是 auto（属性被移除）。
-  await expect(page.locator("html")).not.toHaveAttribute("data-theme", /.*/);
+  await expect(page.locator("html")).not.toHaveAttribute("data-selfreply-theme", /.*/);
   const themePosts = await page.evaluate(() =>
     window.__bridgeCalls
       .filter((call) => call.method === "POST" && call.endpoint === "ui/theme")
@@ -1588,6 +1576,43 @@ test("module load failure surfaces a refresh hint", async ({ page }) => {
   await expect(page.locator("#boot")).toHaveClass(/is-failed/);
   await expect(page.locator(".boot-text")).toHaveText("脚本加载失败，请刷新");
 });
+
+for (const phase of ["initial", "refresh"]) {
+  test(`${phase} config failure remains visible after a later provider failure`, async ({ page }) => {
+    await installBridge(page);
+    const holdLoads = () => {
+      const apiGet = window.AstrBotPluginPage.apiGet;
+      window.AstrBotPluginPage.apiGet = (endpoint) => {
+        if (endpoint === "config") {
+          return new Promise((_, reject) => {
+            window.__failConfig = () => reject(new Error("配置读取失败"));
+          });
+        }
+        if (endpoint === "providers") {
+          return new Promise((_, reject) => {
+            window.__failProviders = () => reject(new Error("provider unavailable"));
+          });
+        }
+        return apiGet(endpoint);
+      };
+    };
+    if (phase === "initial") {
+      await page.addInitScript(holdLoads);
+      await page.goto(`${baseUrl}${PAGE_PATH}`);
+    } else {
+      await openPage(page);
+      await page.evaluate(holdLoads);
+      await page.locator("#refreshBtn").click();
+    }
+    await expect.poll(() => page.evaluate(() => typeof window.__failProviders)).toBe("function");
+    await page.evaluate(() => window.__failConfig());
+    await page.evaluate(() => window.__failProviders());
+    await expect(page.locator("#boot")).toHaveClass(/is-hidden/);
+    await expect(page.locator("#toast")).toHaveText("配置读取失败");
+    await expect(page.locator("#refreshBtn")).toBeEnabled();
+    if (phase === "initial") await expect(page.locator("#saveTopBtn")).toBeDisabled();
+  });
+}
 
 test("fetch non-JSON and pending responses both leave a recoverable page", async ({ page }) => {
   let errors = await openPage(page, "?scenario=bad-json");
@@ -1861,7 +1886,7 @@ const measureContrast = (page, tokens, surfaces) =>
         rows.push({ theme, token, ratio: (bright + 0.05) / (dim + 0.05) });
       };
       for (const theme of ["light", "dark"]) {
-        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.setAttribute("data-selfreply-theme", theme);
         for (const surface of surfaces) {
           const background = probe(surface, "background-color");
           for (const [token, over] of Object.entries(tokens)) {
@@ -1935,25 +1960,33 @@ test("ornament token clears WCAG AA on the surfaces it actually sits on", async 
   }
 });
 
-test("both colour themes resolve the shadow tokens", async ({ page }) => {
-  // 阴影令牌是多段颜色列表，light-dark() 接不了，只能浅深各一份。少一份时该半边
-  // 所有 box-shadow 在计算值阶段落为 none，而颜色/对比度类断言看不出来。
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await installBridge(page, { theme: "light" });
+test("forced-colors keeps keyboard focus visible", async ({ page }) => {
+  await page.emulateMedia({ forcedColors: "active" });
+  await installBridge(page);
   const errors = await openPage(page);
-  const read = () =>
-    page.evaluate(() => ({
-      btn: getComputedStyle(document.querySelector("#saveTopBtn")).boxShadow,
-      card: getComputedStyle(document.querySelector(".master")).boxShadow,
-      nav: getComputedStyle(document.querySelector(".sidenav")).boxShadow,
-    }));
-  for (const theme of ["light", "dark"]) {
-    if (theme === "dark") {
-      await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
-    }
-    const shadows = await read();
-    for (const [name, value] of Object.entries(shadows))
-      expect(value, `${theme} 主题下 ${name} 阴影丢失`).not.toBe("none");
+  for (const [width, selector] of [
+    [1440, ".sidenav-link"],
+    [1440, "#formatWhitelistBtn"],
+    [360, ".mtab"],
+  ]) {
+    await page.setViewportSize({ width, height: 800 });
+    const control = page.locator(selector).first();
+    await expect(control).toBeVisible();
+    await control.focus();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(control).toBeFocused();
+    const outline = await control.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        style: style.outlineStyle,
+        width: parseFloat(style.outlineWidth),
+        color: style.outlineColor,
+      };
+    });
+    expect(outline.style, `${selector} 焦点轮廓样式`).not.toBe("none");
+    expect(outline.width, `${selector} 焦点轮廓宽度`).toBeGreaterThan(0);
+    expect(["transparent", "rgba(0, 0, 0, 0)"]).not.toContain(outline.color);
   }
   expect(errors).toEqual([]);
 });

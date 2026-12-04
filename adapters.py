@@ -14,14 +14,20 @@ from astrbot.api import logger
 from astrbot.api.star import Context
 
 from .models import PLUGIN_ID, MessageRecord, history_display_name
-from .utils import content_to_text, conversation_history, redact_exc_text
+from .utils import content_to_text, conversation_history, raw_umo, redact_exc_text
 
 
 class AstrBotBridge:
     """通过公开 Context API 调用判断模型、识图 Provider 并读取会话历史。"""
 
-    def __init__(self, context: Context) -> None:
+    def __init__(self, context: Context, session_events: dict[str, Any] | None = None) -> None:
         self.context = context
+        self._session_events = session_events if session_events is not None else {}
+
+    def _host_umo(self, umo: str) -> str:
+        # 群级调度键与宿主的成员隔离会话不同；模型选择和历史读取沿用原事件。
+        event = self._session_events.get(umo)
+        return raw_umo(event) if event is not None else umo
 
     @staticmethod
     def _is_missing_provider_error(exc: Exception) -> bool:
@@ -99,7 +105,7 @@ class AstrBotBridge:
         if preferred:
             return preferred
         try:
-            provider_id = await self.context.get_current_chat_provider_id(umo)
+            provider_id = await self.context.get_current_chat_provider_id(self._host_umo(umo))
         except Exception as exc:
             if not self._is_missing_provider_error(exc):
                 raise
@@ -116,6 +122,7 @@ class AstrBotBridge:
         manager = getattr(self.context, "conversation_manager", None)
         if manager is None:
             return []
+        umo = self._host_umo(umo)
         try:
             cid = await manager.get_curr_conversation_id(umo)
             if not cid:

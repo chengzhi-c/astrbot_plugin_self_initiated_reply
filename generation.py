@@ -253,16 +253,18 @@ class GenerationRunner:
         agent_runner: Any,
         *,
         cancel_first: bool,
+        grace_on_interrupt: bool = False,
         on_quarantine: Callable[[], None] | None = None,
     ) -> None:
-        """request_stop 后宽限等待，超时或被再次取消才兜底取消。
+        """request_stop 后宽限等待，超时后兜底取消。
 
         ``cancel_first=True``（调用方已取消）立即注入取消再等收敛窗口；
-        ``cancel_first=False``（超时）先给宿主 run_agent 优雅清理窗口。宽限
+        ``cancel_first=False``（新宿主或超时）先给 run_agent 优雅清理窗口。宽限
         耗尽仍未收敛都注入兜底取消，避免留下孤儿任务。``on_quarantine`` 在
         任务真正被隔离时回调：调用方据此保留发给它的工具直发闸门
         （见 ``_cleanup_generation_state``）。
         """
+        interrupted: asyncio.CancelledError | None = None
 
         def quarantine(task: asyncio.Task[Any], reason: str) -> None:
             if task.done():
@@ -294,6 +296,19 @@ class GenerationRunner:
             返回 True 表示已收敛。二次取消会先按同一判据登记隔离再原样重抛：
             停止意图明确，保守隔离优于留下可能绕过闸门的存活 agent。
             """
+            nonlocal interrupted
+            if grace_on_interrupt:
+                # 重复取消不能打断宿主补齐 tool 结果；截止时间仍为同一个。
+                while True:
+                    try:
+                        done, _ = await asyncio.wait(
+                            {run_task},
+                            timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+                        )
+                    except asyncio.CancelledError as exc:
+                        interrupted = exc
+                        continue
+                    return bool(done)
             try:
                 done, _ = await asyncio.wait(
                     {run_task},
@@ -319,26 +334,27 @@ class GenerationRunner:
                 raise
             return bool(done)
 
-        request_stop = getattr(agent_runner, "request_stop", None)
-        if callable(request_stop):
-            try:
-                request_stop()
-            except Exception:
-                # 优雅停止是尽力而为：失败不能阻断下方的宽限等待与兜底 cancel()。
-                pass
-        if cancel_first:
+        try:
+            request_stop = getattr(agent_runner, "request_stop", None)
+            if callable(request_stop):
+                try:
+                    request_stop()
+                except Exception:
+                    # 优雅停止失败仍须执行有界等待与兜底取消。
+                    pass
+            if cancel_first:
+                run_task.cancel()
+            if await wait_until(grace_deadline()):
+                consume_task_result(run_task)
+                return
             run_task.cancel()
-        if await wait_until(grace_deadline()):
-            # 收敛成功也必须取回结果：以异常收尾时若不读，asyncio 会在事件
-            # 循环里留下无归属的 "Task exception was never retrieved"。
-            consume_task_result(run_task)
-            return
-
-        run_task.cancel()
-        if await wait_until(grace_deadline()):
-            consume_task_result(run_task)
-            return
-        quarantine(run_task, "agent runner ignored cancellation")
+            if await wait_until(grace_deadline()):
+                consume_task_result(run_task)
+                return
+            quarantine(run_task, "agent runner ignored cancellation")
+        finally:
+            if interrupted is not None:
+                raise interrupted
 
     def __init__(
         self,
@@ -495,7 +511,7 @@ class GenerationRunner:
                     and run.ledger.accepts_attempts
                     and self._gate.is_current(run.umo, run.expected_generation)
                     and not self._is_stopping()
-                    and not self._local_gate(run.state, force=run.force)
+                    and not self._local_gate(run.umo, run.state, force=run.force)
                 )
             except Exception:
                 return False
@@ -575,7 +591,7 @@ class GenerationRunner:
         req.image_urls = []
         req.audio_urls = []
         req.func_tool = self._runtime().new_tool_set()
-        req.session_id = run.umo
+        req.session_id = raw_umo(last_event) or run.umo
         run.tool_boundary_state = self.install_agent_tool_boundary(last_event, inherit_tools)
         await self._load_conversation_into(req, last_event, run.umo)
         last_event.set_extra("provider_request", req)
@@ -588,7 +604,7 @@ class GenerationRunner:
             event=last_event,
             plugin_context=run.plugin_context,
             config=self.main_agent_build_config(
-                run.umo, preserve_tool_schema=run.preserve_tool_schema
+                req.session_id, preserve_tool_schema=run.preserve_tool_schema
             ),
             req=req,
             apply_reset=False,
@@ -648,6 +664,10 @@ class GenerationRunner:
             if self._is_stopping() or run.quarantined:
                 return run.abort()
             await self._drain(run.build_result.agent_runner)
+            writer = getattr(run.build_result, "conversation_events", None)
+            if writer is not None:
+                # 完成钩子只暂存修改；通过原 writer 保留宿主的 revision 检查。
+                await writer.flush()
             return None
 
         run_task = asyncio.ensure_future(build_and_drain())
@@ -657,6 +677,8 @@ class GenerationRunner:
         # "Task exception was never retrieved"；回调按注册顺序执行，
         # 本回调在 _discard_background 之前跑。
         run_task.add_done_callback(consume_task_result)
+        # 清理随实际任务结束执行，超时后仍在收尾的任务继续持有自己的临时媒体。
+        run_task.add_done_callback(lambda _done: run.last_event.cleanup_temporary_local_files())
         run_task.add_done_callback(self._discard_background)
 
         def mark_quarantined() -> None:
@@ -694,7 +716,10 @@ class GenerationRunner:
             await self._graceful_stop(
                 run_task,
                 run.build_result.agent_runner if run.build_result is not None else None,
-                cancel_first=True,
+                # 4.30 运行期间已写入工具调用；先 request_stop 才会补齐中断结果。
+                # 旧宿主的延迟 reset 与未完成装配仍按原路径立即取消。
+                cancel_first=run.build_result is None or run.reset_coro is not None,
+                grace_on_interrupt=run.build_result is not None and run.reset_coro is None,
                 on_quarantine=mark_quarantined,
             )
             raise
@@ -713,6 +738,7 @@ class GenerationRunner:
                 run_task,
                 run.build_result.agent_runner if run.build_result is not None else None,
                 cancel_first=False,
+                grace_on_interrupt=run.build_result is not None and run.reset_coro is None,
                 on_quarantine=mark_quarantined,
             )
             raise
@@ -918,10 +944,7 @@ class GenerationRunner:
         provider_id = self.settings.proactive_provider_id
         if not provider_id:
             return {}
-        try:
-            resolved = self._context.get_provider_by_id(provider_id)
-        except Exception:
-            resolved = None
+        resolved = self._context.get_provider_by_id(provider_id)
         if resolved is None:
             logger.warning(
                 "[%s] proactive_provider_id=%s 在宿主里找不到，本轮沿用会话默认模型",
@@ -938,12 +961,9 @@ class GenerationRunner:
         日志里只有一行 timeout——把它和宿主的超时放在一起，才能看出该调哪个数字。
         """
         chain = _chain_providers(run)
-        try:
-            needed = chain_timeout_budget(
-                chain, request_attempts=self.settings.proactive_request_max_retries
-            )
-        except Exception:
-            return
+        needed = chain_timeout_budget(
+            chain, request_attempts=self.settings.proactive_request_max_retries
+        )
         budget = self.settings.generation_timeout_sec
         # 相等也要报：主模型跑满 120s 才切备用，预算正好 120 就是同刻到期。
         if needed is None or budget > needed:
@@ -962,6 +982,7 @@ class GenerationRunner:
         )
 
     def main_agent_build_config(self, umo: str, *, preserve_tool_schema: bool = False) -> Any:
+        session_config = None
         provider_settings = {}
         model_settings = {}
         persona_settings: dict[str, Any] = {}
@@ -991,6 +1012,7 @@ class GenerationRunner:
             if preserve_tool_schema:
                 cron_settings = provider_settings.get("proactive_capability") or {}
                 add_cron_tools = cron_settings.get("add_cron_tools", True)
+            session_config = config_obj
         except Exception as exc:
             # 配置读取或结构解析失败时沿用宿主默认设置，并记录降级原因。
             logger.debug(
@@ -1012,6 +1034,7 @@ class GenerationRunner:
         # provider ID 时把有效候选全部丢掉，主动回复退化成单一候选直达超时。
         # 键集合与加载期探针单源（models.proactive_build_config_kwargs）。
         return self._runtime().new_build_config(
+            session_config=session_config,
             **proactive_build_config_kwargs(
                 provider_settings,
                 model_settings=model_settings,
@@ -1019,7 +1042,7 @@ class GenerationRunner:
                 tool_schema_mode=tool_schema_mode if preserve_tool_schema else "full",
                 add_cron_tools=add_cron_tools if preserve_tool_schema else False,
                 request_max_retries=self.settings.proactive_request_max_retries,
-            )
+            ),
         )
 
     async def build_context_text(self, umo: str, state: SessionState) -> str:

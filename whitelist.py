@@ -131,11 +131,9 @@ class WhitelistManager:
         # 恢复被 _prune 销毁的 SessionState：失败回滚必须复活，
         # 否则日配额/冷却时间戳被静默清零。
         self._sessions.update(pruned)
-        # 恢复被 replace 整键 pop 掉的运行期 UMO 映射。必须原地 clear+update
-        # 而不是属性重绑定：scheduler 持同一 dict 引用，
-        # 换容器会让它继续写孤儿表。
-        self._runtime_umos.clear()
-        self._runtime_umos.update(runtime_umos)
+        # replace 已过滤到原白名单；补回旧映射时保留落盘期间收到的新会话。
+        for key, values in runtime_umos.items():
+            self._runtime_umos.setdefault(key, set()).update(values)
 
     async def commit_change(
         self,
@@ -252,7 +250,7 @@ class WhitelistManager:
             existed=existed,
         )
 
-    async def remove(self, umo: str) -> bool:
+    async def remove(self, umo: str, *, after_replace: Callable[[], None] | None = None) -> bool:
         """把当前会话（含其群组键）移出白名单；返回是否确实移出了（True）。"""
         existed = session_whitelisted(umo, self.settings.whitelist)
         old_whitelist = set(self.settings.whitelist)
@@ -263,6 +261,8 @@ class WhitelistManager:
         # 同 add：快照取在 replace 之前，否则回滚时表已空。
         runtime_umos = self._snapshot_runtime_umos()
         pruned = self.replace(old_whitelist - targets)
+        if after_replace is not None:
+            after_replace()
         return await self._commit_and_audit(
             label="remove",
             umo=umo,

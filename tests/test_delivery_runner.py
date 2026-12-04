@@ -112,7 +112,7 @@ def _make_runner(
     delivered = delivery_mod.DeliveryRunner(
         settings=settings,
         gate=gate,
-        local_gate=lambda state, force: local_gate,
+        local_gate=lambda umo, state, force: local_gate,
         last_events=last_events,
         call_hook=hook if hook is not None else FakeHook(),
         context_send=context_send if context_send is not None else FakeContextSend(),
@@ -208,6 +208,9 @@ async def test_send_reply_unknown_skips_after_send_hook(tmp_path: Path) -> None:
     """UNKNOWN（send 抛异常，真实适配器失败形态）不得触发 after-send hook。"""
     _, models, runner, last_events = _make_runner(tmp_path)
     event = FakeEvent()
+    media = tmp_path / "reply.png"
+    media.write_bytes(b"temporary reply")
+    event._temporary_local_files.append(str(media))
     last_events["s1"] = event
 
     async def failing_send(_message):
@@ -220,11 +223,15 @@ async def test_send_reply_unknown_skips_after_send_hook(tmp_path: Path) -> None:
 
     assert outcome.status is models.SendStatus.UNKNOWN
     assert _hook_names(hook) == ["OnDecoratingResultEvent"]  # 无 after-send
+    assert not media.exists()
 
 
 async def test_send_reply_delivered_triggers_after_send_hook(tmp_path: Path) -> None:
     _, models, runner, last_events = _make_runner(tmp_path)
     event = FakeEvent()
+    media = tmp_path / "reply.png"
+    media.write_bytes(b"temporary reply")
+    event._temporary_local_files.append(str(media))
     last_events["s1"] = event
     hook = FakeHook()
     runner._call_hook = hook
@@ -232,6 +239,7 @@ async def test_send_reply_delivered_triggers_after_send_hook(tmp_path: Path) -> 
 
     assert outcome.status is models.SendStatus.DELIVERED
     assert _hook_names(hook) == ["OnDecoratingResultEvent", "OnAfterMessageSentEvent"]
+    assert not media.exists()
 
 
 async def test_record_unconfirmed_sets_state_fields(tmp_path: Path) -> None:

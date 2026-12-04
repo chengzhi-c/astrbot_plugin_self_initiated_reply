@@ -32,7 +32,7 @@ from .models import (
 from .utils import (
     build_history_text,
     cap_context_text,
-    consume_task_result,
+    converge_cancelled_task,
     latest_user_text,
     parse_decision_json,
     redact_exc_text,
@@ -91,57 +91,11 @@ class DecisionMaker:
         self._invalid_quiet_hours_logged: set[str] = set()
 
     async def _converge_provider_task(self, task: asyncio.Task[Any], reason: str) -> None:
-        """收敛一个超时/被取消的 provider 任务：取消 → 宽限 → 未退才隔离登记。
-
-        ``cancel()`` 是异步投递的，刚调用时 ``task.done()`` 必然为 False，
-        故照 ``generation._graceful_stop`` 的形状给一个宽限窗口，只有宽限
-        耗尽仍未收敛（宿主 provider 吞掉 CancelledError）才交隔离登记。宽限
-        窗口内再收到取消时同样把剩余宽限用完再判定，与 generation 侧同口径。
-        """
-        task.cancel()
-        grace_sec = max(0.0, DECISION_CONVERGE_GRACE_SEC)
-        # 宽限窗口的统一截止时刻：被取消后重入等待时只能用剩余额度，否则一次
-        # 取消就把总收敛时间放大一倍。
-        deadline = asyncio.get_running_loop().time() + grace_sec
-        try:
-            done, _ = await asyncio.wait({task}, timeout=grace_sec)
-        except asyncio.CancelledError:
-            # 宽限窗口内又收到取消（/off、/check、/add、POST /config、terminate）。
-            # 不能据此判定 provider 成了孤儿：取消是异步投递的，它可能正在自行
-            # 收敛，而隔离登记 → _mark_degraded 是单向永久的——一次例行指令就能
-            # 把主动回复永久停摆到重载为止（DEGRADED 留给真的超出
-            # 硬停止窗口的任务）。把剩余宽限用完再决定。
-            task.cancel()
-            try:
-                done, _ = await asyncio.wait(
-                    {task},
-                    timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
-                )
-            except asyncio.CancelledError:
-                # 二次取消：停止意图明确，保守隔离后原样重放。
-                self._quarantine_or_warn(task, reason)
-                raise
-            if done or task.done():
-                consume_task_result(task)
-            else:
-                self._quarantine_or_warn(task, reason)
-            raise
-        if done or task.done():
-            # 宽限窗口内收敛的任务：吃掉以异常收尾者的异常，避免任务回收时
-            # 以无归属的循环级 ERROR 出现（generation 侧同语义）。
-            consume_task_result(task)
-            return
-        self._quarantine_or_warn(task, reason)
-
-    def _quarantine_or_warn(self, task: asyncio.Task[Any], reason: str) -> None:
-        """未收敛 provider 任务的唯一收口：能隔离就隔离，不能就留痕。"""
-        if self._quarantine_task is not None:
-            self._quarantine_task(task, reason)
-            return
-        logger.warning(
-            "[%s] provider task ignored cancellation and is unregistered: %s",
-            PLUGIN_ID,
-            reason,
+        await converge_cancelled_task(
+            task,
+            grace_sec=DECISION_CONVERGE_GRACE_SEC,
+            reason=reason,
+            quarantine_task=self._quarantine_task,
         )
 
     # ------------------------------------------------------------------
@@ -156,6 +110,8 @@ class DecisionMaker:
     ) -> str:
         if force:
             return ""
+        if self.settings.skip_after_direct_call and state.pending_direct_replies:
+            return "正在等待普通回复结束。"
         if self.in_quiet_hours():
             return "免打扰时段。"
         if self.settings.max_daily_replies_per_session and (
@@ -166,7 +122,11 @@ class DecisionMaker:
             # 从未活跃与"静默中"是两回事：无活动记录连判定基线都没有，
             # 沿用"静默不足"文案会误导运营以为配置没生效。
             return "会话暂无活动记录，无法判断静默。"
-        silence_left = state.remaining_silence_sec(self.settings.min_silence_sec, self._clock())
+        silence_left = state.remaining_silence_sec(
+            self.settings.min_silence_sec,
+            self._clock(),
+            include_direct_reply=self.settings.skip_after_direct_call,
+        )
         if silence_left > 0:
             # max(0, ...)：载入时时间戳被钳到 now + MAX_CLOCK_SKEW_SEC，
             # 差值可能为负，不能向运营者显示负的剩余静默。

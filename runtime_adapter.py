@@ -16,7 +16,7 @@ from __future__ import annotations
 import importlib
 import inspect
 from collections.abc import AsyncIterator, Callable
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -460,6 +460,7 @@ class AstrBotRuntimeAdapter:
                         tool_set.remove_tool(name)
                 elif name in drop or (handoff_tool is not None and isinstance(tool, handoff_tool)):
                     tool_set.remove_tool(name)
+            self._inline_background_tools(tool_set)
             remaining_tools = list(tool_set.tools)
             remaining = [tool.name for tool in remaining_tools]
         except Exception as exc:
@@ -538,6 +539,7 @@ class AstrBotRuntimeAdapter:
                         active=bool(getattr(tool, "active", True)),
                     )
                     tool_set.tools[index] = guarded
+                self._inline_background_tools(tool_set)
         except Exception as exc:
             logger.warning(
                 "[%s] tool schema guard failed (%s); aborting proactive run",
@@ -546,6 +548,15 @@ class AstrBotRuntimeAdapter:
             )
             return False
         return True
+
+    @staticmethod
+    def _inline_background_tools(tool_set: Any) -> None:
+        # 宿主后台任务会越过本轮发送闸门的生命周期；只改本轮工具副本。
+        for index, tool in enumerate(tool_set.tools):
+            if getattr(tool, "is_background_task", False):
+                foreground = copy(tool)
+                foreground.is_background_task = False
+                tool_set.tools[index] = foreground
 
     @staticmethod
     def _accepts_build_config_kwarg(config_type: Any, name: str) -> bool:
@@ -562,7 +573,9 @@ class AstrBotRuntimeAdapter:
             param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
 
-    def new_build_config(self, **kwargs: Any) -> Any:
+    def new_build_config(
+        self, *, session_config: dict[str, Any] | None = None, **kwargs: Any
+    ) -> Any:
         config_type = self.capabilities.build_config
         if config_type is None:
             raise RuntimeError("当前 AstrBot 缺少 MainAgentBuildConfig")
@@ -584,6 +597,19 @@ class AstrBotRuntimeAdapter:
                 PLUGIN_ID,
                 "/".join(dropped),
             )
+        factory = getattr(config_type, "from_config", None)
+        if session_config is not None and callable(factory):
+            # 只复制配置值，避开 AstrBotConfig 的保存锁，并隔离宿主的归一化操作。
+            config = factory(deepcopy(dict(session_config)))
+            accepted["tool_call_timeout"] = config.tool_call_timeout
+            accepted["sanitize_context_by_modalities"] = config.sanitize_context_by_modalities
+            accepted["provider_settings"] = {
+                **config.provider_settings,
+                "request_max_retries": accepted["request_max_retries"],
+            }
+            for key, value in accepted.items():
+                setattr(config, key, value)
+            return config
         return config_type(**accepted)
 
     async def load_session_conversation(self, event: Any, context: Any) -> Any:

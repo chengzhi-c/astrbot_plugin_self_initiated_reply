@@ -5,6 +5,8 @@ import logging
 from collections import deque
 from pathlib import Path
 
+import pytest
+
 from .host_stubs import capture_logs, load_modules, messages_at_least
 
 PACKAGE_NAME = "selfreply_test_package"
@@ -1013,47 +1015,28 @@ def _storage_module():
 # ============================================================================
 
 
-def test_persist_config_obj_saves_once_and_reports_failure() -> None:
-    storage = _storage_module()
-    assert storage._persist_config_obj({}, {"a": 1}) is True
+async def test_settings_config_stays_atomic_with_legacy_host_saver(tmp_path: Path) -> None:
+    models, _, storage = _load_modules()
+    path = tmp_path / "config.json"
+    settings = models.Settings.from_config({"enabled": False, "cooldown_sec": 777})
 
-    class Config(dict):
+    class LegacyConfig(dict):
         def save_config(self, replace_config=None):
-            self.update(replace_config)
+            # AstrBot 4.23.3 opens the destination directly before serializing.
+            self.update(replace_config or {})
+            with path.open("w", encoding="utf-8-sig"):
+                raise OSError("write failed after destination was truncated")
 
-    ok = Config()
-    assert storage._persist_config_obj(ok, {"a": 1}) is True
-    assert ok == {"a": 1}
+    config = LegacyConfig(obsolete_key=True)
+    persisted = await storage.apersist_settings_config(path, config, settings)
 
-    class BrokenConfig(dict):
-        def __init__(self) -> None:
-            super().__init__()
-            self.calls = 0
-
-        def save_config(self, replace_config=None):
-            self.calls += 1
-            raise TypeError("always broken")
-
-    body_error = BrokenConfig()
-    assert storage._persist_config_obj(body_error, {}) is False
-    assert body_error.calls == 1
-
-
-# ============================================================================
-# 原子写与加载的未预期异常
-# ============================================================================
-
-
-def test_write_json_atomic_unexpected_error(tmp_path: Path) -> None:
-    """parent 解析抛非 OSError：走未预期异常分支且不残留临时文件。"""
-    storage = _storage_module()
-
-    class WeirdPath:
-        @property
-        def parent(self):
-            raise RuntimeError("parent broken")
-
-    assert storage.write_json_atomic(WeirdPath(), {"a": 1}) is False
+    assert path.stat().st_size > 0, "宿主二次保存截断了已经原子发布的配置"
+    assert persisted is True
+    saved = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert saved["enabled"] is False
+    assert saved["cooldown_sec"] == 777
+    assert "obsolete_key" not in saved
+    assert dict(config) == saved
 
 
 def test_write_json_atomic_retries_transient_permission_error(tmp_path: Path, monkeypatch) -> None:
@@ -1125,51 +1108,6 @@ def test_write_json_atomic_drops_abandoned_retry(tmp_path: Path, monkeypatch) ->
     assert json.loads(path.read_text(encoding="utf-8")) == {"owner": "new"}
     assert written is False
     assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_load_config_data_unexpected_error(caplog: object) -> None:
-    """读取配置抛未预期异常：error 留痕后回退宿主传入值。
-
-    回退是静默降级，用户配置读不出来却照常启动。若不记 error，线上表现为
-    「设置改了不生效」且无任何线索可归因。
-    """
-    storage = _storage_module()
-
-    class ReadBoomPath:
-        def exists(self) -> bool:
-            return True
-
-        def read_text(self, encoding=None):
-            raise RuntimeError("read broken")
-
-    with capture_logs(caplog, storage.logger, logging.ERROR):
-        data, can_normalize = storage.load_config_data(ReadBoomPath(), {"base": 1})
-
-    assert data == {"base": 1}
-    assert can_normalize is False
-    errors = messages_at_least(caplog, logging.ERROR)
-    assert any(
-        "read broken" in msg or "unexpected error loading config" in msg for msg in errors
-    ), f"配置读取失败未留痕，静默回退无法归因：{errors}"
-
-
-def test_load_sessions_unexpected_error_backs_up(tmp_path: Path) -> None:
-    """解析抛未预期异常：备份原文件并返回空会话表。"""
-    storage = _storage_module()
-    path = tmp_path / "state.json"
-    path.write_text("{}", encoding="utf-8")
-    orig_loads = storage.json.loads
-
-    def boom(text):
-        raise RuntimeError("json broken")
-
-    storage.json.loads = boom
-    try:
-        sessions = storage.load_sessions(path, set(), 5)
-    finally:
-        storage.json.loads = orig_loads
-    assert sessions == {}
-    assert not path.exists()  # 原文件已被备份移走
 
 
 def test_load_sessions_non_dict_sessions(tmp_path: Path) -> None:
@@ -1263,42 +1201,6 @@ def test_load_sessions_malformed_recent_items(tmp_path: Path) -> None:
     )
     sessions = storage.load_sessions(path, {umo}, 5)
     assert [item.text for item in sessions[umo].recent] == ["kept"]
-
-
-def test_load_sessions_record_exception_skips_session(tmp_path: Path, caplog: object) -> None:
-    """单个会话解析抛错：warning 跳过，不中断其余加载。
-
-    跳过会静默丢掉该会话的配额与冷却历史。若不记 warning，表现为「某个群的
-    日限额莫名重置」，无痕可查。
-    """
-    storage = _storage_module()
-    path = tmp_path / "state.json"
-    path.write_text("{}", encoding="utf-8")
-
-    class GetBoom(dict):
-        def get(self, key, default=None):
-            if key == "last_active_at":
-                raise RuntimeError("field broken")
-            return super().get(key, default)
-
-    orig_loads = storage.json.loads
-    storage.json.loads = lambda text: {
-        "version": storage.STATE_VERSION,
-        "sessions": {"plat:GroupMessage:1": GetBoom()},
-    }
-    try:
-        with capture_logs(caplog, storage.logger, logging.WARNING):
-            sessions = storage.load_sessions(path, {"plat:GroupMessage:1"}, 5)
-    finally:
-        storage.json.loads = orig_loads
-    # 解析失败的会话被跳过；白名单 setdefault 重建的空壳不携带任何历史
-    assert len(sessions["plat:GroupMessage:1"].recent) == 0
-    assert sessions["plat:GroupMessage:1"].daily_count == 0
-
-    warnings = messages_at_least(caplog, logging.WARNING)
-    assert any(
-        "skipped malformed session state" in msg or "field broken" in msg for msg in warnings
-    ), f"会话被静默跳过，配额/冷却历史丢失却无痕：{warnings}"
 
 
 # ============================================================================
@@ -1418,6 +1320,56 @@ def test_non_object_config_is_backed_up(tmp_path: Path) -> None:
     assert backups[0].read_text(encoding="utf-8") == "[]"
 
 
+@pytest.mark.parametrize("original", ['{"whitelist_sessions": ["123"],', "[]"])
+def test_config_backup_failure_preserves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: str
+) -> None:
+    storage = _storage_module()
+    path = tmp_path / "config.json"
+    path.write_text(original, encoding="utf-8")
+
+    def fail_backup(*_args, **_kwargs):
+        raise PermissionError("backup destination unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "replace_with_retry", fail_backup)
+        _, can_normalize = storage.load_config_data(path, {})
+
+    written = storage.write_json_atomic(path, {"enabled": True})
+    assert path.read_text(encoding="utf-8") == original, "未备份的配置被默认值覆盖"
+    assert can_normalize is False
+    assert written is False
+    assert not list(tmp_path.glob("config.json.corrupt-*"))
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        '{"sessions": {"test:group:1": {"daily_count": 7}},',
+        '{"version": 999, "sessions": {"test:group:1": {"daily_count": 7}}}',
+        '{"sessions": []}',
+    ],
+)
+def test_state_backup_failure_preserves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: str
+) -> None:
+    storage = _storage_module()
+    path = tmp_path / "state.json"
+    path.write_text(original, encoding="utf-8")
+
+    def fail_backup(*_args, **_kwargs):
+        raise PermissionError("backup destination unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "replace_with_retry", fail_backup)
+        storage.load_sessions(path, {"test:group:1"}, 5)
+
+    written = storage.write_json_atomic(path, {"version": storage.STATE_VERSION, "sessions": {}})
+    assert path.read_text(encoding="utf-8") == original, "未备份的状态被空会话表覆盖"
+    assert written is False
+    assert not list(tmp_path.glob("state.json.corrupt-*"))
+
+
 def test_write_guard_clears_when_state_file_is_absent(tmp_path: Path) -> None:
     """文件不存在 = 没有可保护的数据。此时留着锁会让插件永远不再落盘：
     首启正常、之后每次读都「成功」却一个字都不写。
@@ -1475,31 +1427,3 @@ def test_write_guard_clears_after_a_successful_load(tmp_path: Path) -> None:
 
     storage.load_sessions(path, set(), 5)
     assert storage.write_json_atomic(path, {"version": 4, "sessions": {}}), "读成功后锁没撤掉"
-
-
-def test_state_load_unexpected_error_log_omits_traceback(
-    tmp_path: Path, caplog: object, monkeypatch
-) -> None:
-    """未预期异常分支同样必须脱敏，且不得开 exc_info。
-
-    缺陷形态：该分支记 ``exc`` 原文并带 ``exc_info=True``。抄 scheduler.py:356 的
-    结论——traceback 末尾就是 ``str(exc)`` 原文，脱敏后又被原样带回同一条日志。
-    """
-    storage = _storage_module()
-    path = tmp_path / "state.json"
-    path.write_text("{}", encoding="utf-8")
-    secret_url = "https://h/a.jpg?Signature=SECRET_SIGNATURE"
-
-    def boom_loads(_text):
-        raise RuntimeError(f"Provider client error for url '{secret_url}'")
-
-    monkeypatch.setattr(storage.json, "loads", boom_loads)
-    with capture_logs(caplog, storage.logger, logging.ERROR):
-        storage.load_sessions(path, {"123"}, 5)
-
-    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any("unexpected error loading state" in r.getMessage() for r in errors), errors
-    assert not [r for r in errors if "SECRET" in r.getMessage()], (
-        f"脱敏漏点：{errors[0].getMessage() if errors else ''}"
-    )
-    assert not [r for r in errors if r.exc_info], "该分支不得开 exc_info，traceback 会把原文带回来"

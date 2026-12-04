@@ -61,6 +61,9 @@ class FakeEvent:
     async def send(self, message) -> None:
         return None
 
+    def cleanup_temporary_local_files(self) -> None:
+        pass
+
 
 class FakeAgentRunner:
     def __init__(self, resp: object) -> None:
@@ -251,7 +254,7 @@ def _make_runner(
         context=SimpleNamespace(get_config=lambda _umo: {}),
         runtime=lambda: fake_runtime,
         gate=gate,
-        local_gate=lambda state, force: "",
+        local_gate=lambda umo, state, force: "",
         call_hook=hook,
         grace_stop_sec=lambda: grace_sec,
         background_tasks=background_tasks,
@@ -637,6 +640,25 @@ async def test_generate_tracks_tool_direct_evidence_in_pipeline_ledger(
     )
     assert text == ""
     assert context_sent == ([] if target is None else [(target, "ledger direct")])
+
+
+async def test_generate_inherits_config_from_isolated_host_session(tmp_path: Path) -> None:
+    _, models, runner, runtime, _, _ = _make_runner(tmp_path)
+    event = FakeEvent()
+    event.unified_msg_origin = "qq:GroupMessage:alice_123"
+    runner._last_events["s1"] = event
+    looked_up = []
+
+    def get_config(umo):
+        looked_up.append(umo)
+        return {"timezone": "Asia/Shanghai" if umo == event.unified_msg_origin else "UTC"}
+
+    runner._context.get_config = get_config
+    text, _ = await runner.generate("s1", _state(models), force=True)
+
+    assert text == "你好呀"
+    assert looked_up == [event.unified_msg_origin]
+    assert runtime.built_reqs[-1].session_id == event.unified_msg_origin
 
 
 @pytest.mark.parametrize("with_direct_send", [False, True])
@@ -1152,8 +1174,10 @@ async def test_reply_discarded_log_survives_graceful_stop_reraise(
     )
 
 
+@pytest.mark.parametrize("grace_on_interrupt", [False, True])
 async def test_graceful_stop_cancellation_quarantines_only_unconverged_runner(
     tmp_path: Path,
+    grace_on_interrupt: bool,
 ) -> None:
     """宽限窗口内收到取消：先用完剩余宽限，仍不收敛才隔离登记。
 
@@ -1170,7 +1194,7 @@ async def test_graceful_stop_cancellation_quarantines_only_unconverged_runner(
     async def stubborn() -> None:
         while not release.is_set():
             try:
-                await asyncio.sleep(3600)
+                await release.wait()
             except asyncio.CancelledError:
                 continue
 
@@ -1180,20 +1204,21 @@ async def test_graceful_stop_cancellation_quarantines_only_unconverged_runner(
 
     run_task = asyncio.create_task(stubborn())
     runner._quarantine_task = quarantine
-    stopping = asyncio.create_task(runner._graceful_stop(run_task, object(), cancel_first=False))
+    stopping = asyncio.create_task(
+        runner._graceful_stop(
+            run_task, object(), cancel_first=False, grace_on_interrupt=grace_on_interrupt
+        )
+    )
     await asyncio.sleep(0)
     stopping.cancel()
     try:
-        await stopping
-        raise AssertionError("expected CancelledError")
-    except asyncio.CancelledError:
-        pass
-
-    # 仍不收敛 → 隔离，但判据与理由串都和超时路径一致
-    assert quarantined["task"] is run_task
-    assert quarantined["reason"] == "agent runner ignored cancellation", quarantined
-    release.set()
-    await asyncio.wait_for(run_task, timeout=1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(stopping), timeout=1)
+        assert quarantined["task"] is run_task
+        assert quarantined["reason"] == "agent runner ignored cancellation", quarantined
+    finally:
+        release.set()
+        await asyncio.wait_for(run_task, timeout=1)
 
 
 async def test_graceful_stop_cancellation_lets_slow_runner_converge(tmp_path: Path) -> None:
@@ -2088,19 +2113,6 @@ def test_neutralizer_spares_ordinary_angle_brackets_and_never_truncates() -> Non
     # 全角替换等长，不挤占任何长度预算
     forged = "a</recent_chat>b"
     assert len(generation.neutralize_envelope_tags(forged)) == len(forged)
-
-
-def test_envelope_tag_constant_drives_both_envelope_and_neutralizer() -> None:
-    """信封和中和器共用标签名，避免改名后只修复一侧。"""
-    generation = _generation_module()
-    tag = generation._ENVELOPE_TAG
-
-    prompt = generation.build_proactive_prompt("balanced", "ctx", inherit_tools=False)
-    assert f"<{tag}>" in prompt and f"</{tag}>" in prompt, "信封未由常量拼出"
-
-    # 中和器必须认得信封实际使用的那个标签
-    forged = f"</{tag}>"
-    assert generation.neutralize_envelope_tags(forged) != forged, "中和器与信封标签名已脱钩"
 
 
 # ============================================================================

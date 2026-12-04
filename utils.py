@@ -15,7 +15,7 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlparse
 
@@ -152,19 +152,6 @@ def strip_log_control(text: Any) -> str:
     return str(text if text is not None else "").translate(_LOG_CONTROL_REMOVAL)
 
 
-def safe_exc_text(exc: BaseException) -> str:
-    """异常文本提取的单点收口：``__str__`` 本身抛异常时退化为类型名。
-
-    在投递路径的 ``except`` 块里构造 ``SendOutcome(status, str(exc))`` 时，
-    二次抛出会跳过账本记账，消息若已提交，下一轮会重复发送。
-    调用方不得直接 ``str(exc)``。
-    """
-    try:
-        return str(exc)
-    except Exception:
-        return type(exc).__name__
-
-
 def _redact_url_fallback(text: str) -> str:
     """urlparse 分解不了（畸形 IPv6 等）或没有 netloc 时的脱敏兜底。
 
@@ -271,7 +258,7 @@ def redact_sensitive_text(text: str) -> str:
 
 
 def redact_exc_text(exc: BaseException) -> str:
-    return redact_sensitive_text(safe_exc_text(exc))
+    return redact_sensitive_text(str(exc))
 
 
 async def maybe_await(value: Any) -> Any:
@@ -291,6 +278,51 @@ def consume_task_result(task_or_future: asyncio.Future[Any]) -> None:
     if task_or_future.cancelled():
         return
     task_or_future.exception()
+
+
+async def converge_cancelled_task(
+    task: asyncio.Task[Any],
+    *,
+    grace_sec: float,
+    reason: str,
+    quarantine_task: Callable[[asyncio.Task[Any], str], None] | None,
+) -> None:
+    """取消外部调用，宽限结束后把仍存活的任务交给插件生命周期。"""
+
+    def quarantine_or_warn() -> None:
+        if quarantine_task is not None:
+            quarantine_task(task, reason)
+            return
+        task.add_done_callback(consume_task_result)
+        logger.warning(
+            "[%s] provider task ignored cancellation and is unregistered: %s",
+            PLUGIN_ID,
+            reason,
+        )
+
+    task.cancel()
+    deadline = asyncio.get_running_loop().time() + grace_sec
+    try:
+        done, _ = await asyncio.wait({task}, timeout=grace_sec)
+    except asyncio.CancelledError:
+        # 再次取消只使用剩余宽限，避免正常收尾的 SDK 被过早隔离。
+        task.cancel()
+        try:
+            done, _ = await asyncio.wait(
+                {task}, timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+            )
+        except asyncio.CancelledError:
+            quarantine_or_warn()
+            raise
+        if done or task.done():
+            consume_task_result(task)
+        else:
+            quarantine_or_warn()
+        raise
+    if done or task.done():
+        consume_task_result(task)
+    else:
+        quarantine_or_warn()
 
 
 async def build_history_text(

@@ -56,18 +56,6 @@ def _update_config_obj(config_obj: Any, data: dict[str, Any]) -> bool:
         return False
 
 
-def _persist_config_obj(config_obj: Any, data: dict[str, Any]) -> bool:
-    save_config = getattr(config_obj, "save_config", None)
-    if save_config is None:
-        return True
-    try:
-        save_config(data)
-        return True
-    except Exception as exc:
-        logger.warning("[%s] failed to save AstrBot config: %s", PLUGIN_ID, redact_exc_text(exc))
-    return False
-
-
 def _json_file_matches(path: Path, expected: dict[str, Any]) -> bool:
     """磁盘 JSON 已解析内容与期望字典是否逐字等价（跳写判据的唯一实现）。
 
@@ -121,13 +109,7 @@ def replace_with_retry(
 
 
 def _read_text_with_retry(path: Path) -> str:
-    """``Path.read_text`` 的瞬时占用重试包装。
-
-    Windows 上杀毒软件、并发读写的另一个进程、以及刚被 ``os.replace`` 换掉的
-    句柄都会让读瞬时失败（``PermissionError``）。这类失败**不代表
-    文件内容坏了**：不重试就落进"损坏→备份→空状态"分支，等于把一份完好的状态
-    直接清空。
-    """
+    """重试 Windows 文件扫描和句柄替换引起的瞬时读取占用。"""
     for attempt in range(_REPLACE_RETRY_ATTEMPTS):
         try:
             return path.read_text(encoding="utf-8-sig")
@@ -154,6 +136,7 @@ def _backup_unmigrated_legacy_state(path: Path, keys: set[str]) -> None:
             redact_exc_text(exc),
         )
         return
+    _unblock_writes(path)
     logger.warning(
         "[%s] ambiguous legacy session keys %s were preserved in %s before filtering",
         PLUGIN_ID,
@@ -162,21 +145,21 @@ def _backup_unmigrated_legacy_state(path: Path, keys: set[str]) -> None:
     )
 
 
-# 本次运行中读取失败过的路径。必须是内存态而非文件锁：读只在启动发生一次，
+# 本次运行中读取失败或未能备份的路径。必须是内存态而非文件锁：读只在启动发生一次，
 # 文件锁得靠「下次读成功」才撤，一旦某次瞬时读失败（占用/杀软扫描），锁会跨重启
 # 一直留着，插件从此再也不落盘。内存态下次启动自然清零，重试即恢复。
 _write_blocked: set[str] = set()
 
 
 def _block_writes(path: Path) -> None:
-    """读取失败后禁止本次运行写回该路径。
+    """读取或备份失败后禁止本次运行写回该路径。
 
     读失败时内存里是空状态，此刻写回去就是拿空白覆盖用户的配额、冷却与历史。
     只留副本不够——副本自己也可能因为同一把文件锁而失败。
     """
     _write_blocked.add(str(path))
     logger.error(
-        "[%s] state file could not be read; saving is disabled until the next restart",
+        "[%s] file load or backup failed; saving is disabled until the next restart",
         PLUGIN_ID,
     )
 
@@ -221,10 +204,11 @@ def write_json_atomic(
     tmp_path: Path | None = None
     try:
         if str(path) in _write_blocked:
-            # 本次启动读这个文件失败过：内存里是空状态，写回去就是覆盖用户的配额
-            # 与历史。放弃本次写入，重启后重新读取即可恢复。
+            # 读取失败或原文件尚未备份，不能用回退状态覆盖用户数据。
             logger.warning(
-                "[%s] skipped writing %s: an earlier load failed this run", PLUGIN_ID, path.name
+                "[%s] skipped writing %s: an earlier load or backup failed this run",
+                PLUGIN_ID,
+                path.name,
             )
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,9 +231,6 @@ def write_json_atomic(
         return True
     except (OSError, UnicodeEncodeError, TypeError, ValueError) as exc:
         logger.warning("[%s] failed to write %s: %s", PLUGIN_ID, path, redact_exc_text(exc))
-    except Exception as exc:
-        # 不开 exc_info：traceback 末尾是 str(exc) 原文，会绕过 redact_exc_text。
-        logger.error("[%s] unexpected error writing %s: %s", PLUGIN_ID, path, redact_exc_text(exc))
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -265,47 +246,46 @@ def load_config_data(path: Path, config_obj: Any) -> tuple[dict[str, Any], bool]
     try:
         disk_data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
+        _unblock_writes(path)
         return data, True
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         # 配置损坏会被默认值覆盖：白名单、延迟、判断模型全回到出厂值。留下
         # 备份，用户至少能把白名单抄回来。
         logger.warning("[%s] failed to load config file: %s", PLUGIN_ID, redact_exc_text(exc))
-        _backup_file(path)
+        return data, _backup_file(path)
     except OSError as exc:
         logger.warning("[%s] failed to read config file: %s", PLUGIN_ID, redact_exc_text(exc))
         return data, False
-    except Exception as exc:
-        logger.error("[%s] unexpected error loading config: %s", PLUGIN_ID, redact_exc_text(exc))
-        return data, False
     else:
         if isinstance(disk_data, dict):
+            _unblock_writes(path)
             data.update(disk_data)
         else:
             logger.warning("[%s] config file is not an object; backing it up", PLUGIN_ID)
-            _backup_file(path)
+            return data, _backup_file(path)
     return data, True
 
 
-def _backup_file(path: Path) -> None:
+def _backup_file(path: Path) -> bool:
     """Move a damaged file aside so the cause is recoverable."""
     try:
         backup = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
         replace_with_retry(path, backup)
+        _unblock_writes(path)
         logger.error("[%s] file backed up to %s", PLUGIN_ID, backup.name)
+        return True
     except FileNotFoundError:
         # 版本不符分支已把文件移走，调用方随后解析失败时无需重复告警。
-        return
+        _unblock_writes(path)
+        return False
     except OSError:
-        # 备份失败时不阻断加载，但必须说清后果：损坏文件没被移走，后续写入可能
-        # 会把它覆盖掉，用户再无从查证原始数据。
-        logger.error(
-            "[%s] failed to back up file %s; the damaged file may be overwritten by the next write",
-            PLUGIN_ID,
-            path,
-        )
+        logger.error("[%s] failed to back up file %s", PLUGIN_ID, path)
+        _block_writes(path)
+    return False
 
 
-def _read_state_document(path: Path) -> dict[Any, Any]:
+def _read_state_document(path: Path) -> tuple[dict[Any, Any], bool]:
+    backed_up = False
     try:
         data = json.loads(_read_text_with_retry(path))
         if not isinstance(data, dict):
@@ -313,6 +293,7 @@ def _read_state_document(path: Path) -> dict[Any, Any]:
             # 不备份不记录的话，下一次状态落盘会静默覆盖它，用户无从查证。
             # 空对象 {} 是合法空状态，必须继续走下方解析而不是备份。
             raise json.JSONDecodeError("state document is not a JSON object", str(path), 0)
+        _unblock_writes(path)
         file_version = data.get("version")
         # 归一成字符串再比：手改/迁移脚本会写出 "4"，严格 != 把同一版本判成不符，
         # 日志冒出 file=4 expected=4 的假矛盾，还平白备份走原文件。
@@ -325,8 +306,7 @@ def _read_state_document(path: Path) -> dict[Any, Any]:
                 STATE_VERSION,
                 type(STATE_VERSION).__name__,
             )
-            _backup_file(path)
-        _unblock_writes(path)
+            backed_up = _backup_file(path)
         raw_sessions = data.get("sessions", {})
         if not isinstance(raw_sessions, dict):
             # 顶层是对象但 sessions 不是对象，同样是被外部改坏的文件：不备份不
@@ -335,12 +315,12 @@ def _read_state_document(path: Path) -> dict[Any, Any]:
             # 与顶层非对象走同一条备份+ERROR 路径（不静默丢数据）。
             # 键缺失时 get 返回 {}，那是合法空状态，不走到这里。
             raise json.JSONDecodeError("state sessions is not a JSON object", str(path), 0)
-        return raw_sessions
+        return raw_sessions, backed_up
     except FileNotFoundError:
         # 明确的文件不存在与 stat() 的其它 OSError 不同：Path.exists() 会把后者
         # 也折成 False，空状态随后落盘就会覆盖原状态。
         _unblock_writes(path)
-        return {}
+        return {}, False
     except OSError as exc:
         # 读不到 ≠ 内容坏了。这条分支绝不能 move 原文件：换掉一份完好的状态
         # 等于把用户的配额、冷却与历史一次清空（Windows 上杀毒/并发读会触发）。
@@ -349,14 +329,7 @@ def _read_state_document(path: Path) -> dict[Any, Any]:
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         logger.error("[%s] failed to load state (backing up): %s", PLUGIN_ID, redact_exc_text(exc))
         _backup_file(path)
-        # 原文件已经移到 .corrupt-*，磁盘上不再有会被空状态覆盖的内容。
-        _unblock_writes(path)
-    except Exception as exc:
-        # 不开 exc_info：traceback 末尾是 str(exc) 原文，会把刚脱掉的内容带回同一条
-        # 日志（口径同 scheduler.py 的 delayed check 分支）。
-        logger.error("[%s] unexpected error loading state: %s", PLUGIN_ID, redact_exc_text(exc))
-        _backup_file(path)
-    return {}
+    return {}, backed_up
 
 
 def _load_recent_records(
@@ -418,7 +391,7 @@ def load_sessions(path: Path, whitelist: set[str], recent_limit: int) -> dict[st
     """
     load_now = now_ts()
     sessions: dict[str, SessionState] = {}
-    raw_sessions = _read_state_document(path)
+    raw_sessions, backed_up = _read_state_document(path)
 
     for raw_umo, raw in raw_sessions.items():
         umo = str(raw_umo or "").strip()
@@ -435,16 +408,8 @@ def load_sessions(path: Path, whitelist: set[str], recent_limit: int) -> dict[st
                 type(raw).__name__,
             )
             continue
-        try:
-            key = whitelist_storage_key(umo)
-            sessions[key] = _load_session_record(raw, recent_limit, load_now)
-        except Exception as exc:
-            logger.warning(
-                "[%s] skipped malformed session state %s: %s",
-                PLUGIN_ID,
-                umo,
-                redact_exc_text(exc),
-            )
+        key = whitelist_storage_key(umo)
+        sessions[key] = _load_session_record(raw, recent_limit, load_now)
 
     # 迁移必须先于白名单过滤：裸群号不是任何白名单写法，先过滤就把它丢掉，迁移
     # 再也看不到它，升级用户的当日配额与历史当场归零（version 匹配不备份，下一次
@@ -455,8 +420,8 @@ def load_sessions(path: Path, whitelist: set[str], recent_limit: int) -> dict[st
     filtered_legacy_keys = {
         key for key in unmigrated_keys if not session_whitelisted(key, whitelist)
     }
-    # 白名单过滤会删掉这些歧义键，先复制原文件以免下一次落盘永久覆盖状态。
-    if filtered_legacy_keys:
+    # 版本备份已保留整份原文；只有尚未备份时才另存歧义键的来源文件。
+    if filtered_legacy_keys and not backed_up:
         _backup_unmigrated_legacy_state(path, filtered_legacy_keys)
 
     sessions = {
@@ -548,7 +513,8 @@ async def apersist_settings_config(
 ) -> bool:
     """原子落盘当前 Settings 并同步宿主配置对象；只有文件写盘进线程。
 
-    宿主 ``save_config`` 的线程安全性未知，仍在事件循环内同步执行。
+    宿主配置对象在事件循环内同步。文件由本函数原子发布一次；旧宿主的
+    ``save_config`` 会直接截断同一文件，不能在发布后再次调用。
 
     取消时必须等这一次写盘真正落地再重放，理由同 ``save_storage``：裸 await 下
     取消立刻抛错而写盘线程照跑，它随后的 ``os.replace`` 会落到回滚的写盘**之后**
@@ -576,7 +542,7 @@ async def apersist_settings_config(
                     raise
                 continue
         raise
-    # 旧实例可能在写线程返回后才恢复执行；宿主 save_config 也会重新写盘。
+    # 旧实例可能在写线程返回后才恢复执行，不得再覆盖宿主配置对象。
     if not success or (abandoned is not None and abandoned()):
         return False
-    return _update_config_obj(config_obj, data) and _persist_config_obj(config_obj, data)
+    return _update_config_obj(config_obj, data)

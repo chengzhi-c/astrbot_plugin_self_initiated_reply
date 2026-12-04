@@ -1163,6 +1163,14 @@ def test_rollback_reschedules_check_scheduled_inside_the_window(
     """禁用配置应用失败后，保留保存窗口收到的消息并重排其检查。"""
 
     async def scenario(plugin, main):
+        # 启动写盘也调用 _save_storage；先等它结束，窗口注入才只作用于配置应用。
+        await asyncio.gather(
+            *(
+                task
+                for task in plugin._background_tasks
+                if task is not plugin._scheduler.image_cleanup_task
+            )
+        )
         # 1) 先让延迟表空着：快照的 delay_umos 因此不含本会话
         # 配置下限会把 0 夹到 5，这里直接改运行期字段，省掉每轮 5 秒空等。
         plugin.settings.message_delay_sec = 0
@@ -1196,6 +1204,7 @@ def test_rollback_reschedules_check_scheduled_inside_the_window(
 
         async def window_save():
             if not delivered.is_set():
+                assert plugin.settings.enabled is False, "消息必须在配置应用窗口内投递"
                 await plugin.on_message(make_event(umo=UMO, message_str="窗口内的消息"))
                 await plugin.on_message(make_event(umo=other_umo, message_str="另一个会话的消息"))
                 delivered.set()

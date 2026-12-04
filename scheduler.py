@@ -125,13 +125,17 @@ class SessionScheduler:
         return max(self.settings.message_delay_sec, self.settings.min_silence_sec)
 
     def remaining_silence_sec(self, state: SessionState) -> float:
-        return state.remaining_silence_sec(self.settings.min_silence_sec, now_ts())
+        return state.remaining_silence_sec(
+            self.settings.min_silence_sec,
+            now_ts(),
+            include_direct_reply=self.settings.skip_after_direct_call,
+        )
 
     def schedule_delayed_check(
         self,
         umo: str,
         *,
-        delay_sec: int | None,
+        delay_sec: float | None,
         trigger: str,
         force: bool,
         generation: int | None = None,
@@ -221,7 +225,7 @@ class SessionScheduler:
             event.set()
 
     async def _wait_initial_delay_and_validate(
-        self, umo: str, delay_sec: int | None, generation: int | None
+        self, umo: str, delay_sec: float | None, generation: int | None
     ) -> bool:
         delay = self.settings.message_delay_sec if delay_sec is None else max(0, delay_sec)
         if delay > 0:
@@ -317,7 +321,7 @@ class SessionScheduler:
         self,
         umo: str,
         *,
-        delay_sec: int | None = None,
+        delay_sec: float | None = None,
         trigger: str = CheckTrigger.MESSAGE_DELAY,
         force: bool = False,
         generation: int | None = None,
@@ -373,13 +377,9 @@ class SessionScheduler:
     # 图片与事件清理
     # ------------------------------------------------------------------
 
-    def _image_age_sec(self) -> float:
-        """图片保留窗口；规格表已按同一下限夹取，这里兜住直写 ``settings`` 的路径。"""
-        return max(float(MIN_VISION_IMAGE_AGE_SEC), float(self.settings.vision_image_age_sec))
-
     def _expire_image_index(self, current: float) -> float:
         """回收过期图片索引（纯内存，无磁盘 IO），返回保留窗口。"""
-        image_age = self._image_age_sec()
+        image_age = self.settings.vision_image_age_sec
         self._drop_older_images(current - image_age)
         return image_age
 
@@ -550,7 +550,7 @@ class SessionScheduler:
     async def _image_cleanup_loop(self) -> None:
         while self._should_run():
             try:
-                image_age = self._image_age_sec()
+                image_age = self.settings.vision_image_age_sec
                 # 清理周期取图片保留窗口的一半，夹在 [MIN_VISION_IMAGE_AGE_SEC,
                 # EVENT_CLEANUP_INTERVAL_SEC]：磁盘上限可控，又不至于频繁 rglob。
                 await asyncio.sleep(

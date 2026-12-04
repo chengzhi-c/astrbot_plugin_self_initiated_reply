@@ -277,7 +277,7 @@ def test_config_rollback_restores_sessions_and_locks(tmp_path: Path) -> None:
         result = await webapi_module(main)._api_post_config(plugin)
         assert result.get("ok") is False
         assert umo in plugin.sessions
-        assert umo in plugin._session_locks
+        assert umo in plugin._gate.locks_view
 
         # §11 B2：原对象复活（身份即正确性，在途任务持的是它）
         restored = plugin.sessions[umo]
@@ -514,7 +514,7 @@ def test_direct_call_during_after_send_keeps_observation_closed(
                 await asyncio.sleep(0.002)
                 direct = make_event(message_str="@Bot Bob 的问题", sender_id="bob")
                 direct.is_at_or_wake_command = True
-                await plugin.on_message(direct)
+                await asyncio.create_task(plugin.on_message(direct))
                 assert state.last_proactive_observed_at == state.last_active_at
             return False
 

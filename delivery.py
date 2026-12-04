@@ -233,7 +233,7 @@ class DeliveryRunner:
             return STOPPING_REPLY_TEXT
         gate = "" if self._gate.is_current(umo, expected_generation) else STALE_TASK_MESSAGE
         if not gate:
-            gate = self._local_gate(state, force=force)
+            gate = self._local_gate(umo, state, force=force)
         if gate:
             logger.debug(
                 "[%s] skip before send ledger_id=%s session=%s trigger=%s reason=%s",
@@ -255,7 +255,7 @@ class DeliveryRunner:
                 expected_generation=expected_generation,
                 quote=quote,
                 target_event=target_event,
-                check_gate=lambda: self._local_gate(state, force=force),
+                check_gate=lambda: self._local_gate(umo, state, force=force),
             )
             if not sent.delivered:
                 if sent.status is SendStatus.UNKNOWN:
@@ -271,7 +271,7 @@ class DeliveryRunner:
                     if sent.code is SuppressCode.STOPPING:
                         return STOPPING_REPLY_TEXT
                     if sent.code is SuppressCode.GATE_REJECTED:
-                        return self._local_gate(state, force=force) or LEDGER_SEALED_REPLY_TEXT
+                        return self._local_gate(umo, state, force=force) or LEDGER_SEALED_REPLY_TEXT
                     if sent.code is SuppressCode.HOOK_STOPPED:
                         return "装饰钩子已中止回复。"
                     return STALE_REPLY_MESSAGE
@@ -560,6 +560,8 @@ class DeliveryRunner:
             )
             last_event.clear_result()
             return SendOutcome(SendStatus.FAILED_BEFORE_SUBMIT, safe_detail)
+        finally:
+            last_event.cleanup_temporary_local_files()
 
     async def _send_via_context(
         self,

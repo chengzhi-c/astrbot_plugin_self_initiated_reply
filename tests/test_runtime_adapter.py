@@ -812,3 +812,44 @@ def test_legacy_conversation_swallows_converter_failure() -> None:
     context = SimpleNamespace(conversation_manager=SimpleNamespace(to_legacy_conversation=boom))
 
     assert adapter.legacy_conversation(record, context) is record
+
+
+@pytest.mark.parametrize("policy", ["keep", "drop", "schema"])
+def test_allowed_background_tools_stay_with_the_proactive_run(policy) -> None:
+    runtime = _load_adapter()
+    adapter = _adapter(runtime)
+    original = SimpleNamespace(
+        name="safe",
+        description="Background lookup",
+        parameters={"type": "object"},
+        handler=object(),
+        is_background_task=True,
+        execution_timeout=17,
+    )
+    ordinary = SimpleNamespace(name="ordinary", is_background_task=False)
+    request = SimpleNamespace(func_tool=_ToolSet([original, ordinary]))
+    raw_tools = _ToolSet([original])
+    if policy == "schema":
+        result = adapter.guard_final_tools(
+            request,
+            block=frozenset(),
+            agent_runner=SimpleNamespace(_skill_like_raw_tool_set=raw_tools),
+        )
+        assert raw_tools.tools[0].is_background_task is False
+        assert raw_tools.tools[0] is not original
+    else:
+        result = adapter.filter_final_tools(
+            request,
+            keep=frozenset({"safe", "ordinary"}) if policy == "keep" else None,
+        )
+    assert result is True
+    guarded = request.func_tool.tools[0]
+    assert guarded.is_background_task is False
+    assert guarded is not original
+    assert original.is_background_task is True
+    assert guarded.name == original.name
+    assert guarded.description == original.description
+    assert guarded.parameters is original.parameters
+    assert guarded.handler is original.handler
+    assert guarded.execution_timeout == original.execution_timeout
+    assert request.func_tool.tools[1] is ordinary

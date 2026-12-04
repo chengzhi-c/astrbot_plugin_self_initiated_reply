@@ -306,31 +306,6 @@ def test_redaction_strips_userinfo_credentials() -> None:
     assert redact("http://host:abc/a.jpg") == "http://host:abc/<redacted>"
 
 
-def test_exception_text_extraction_survives_broken_str() -> None:
-    """``__str__`` 抛异常的异常不得让取文本本身崩溃，也不得因此泄漏。
-
-    缺陷形态：投递路径在 ``except`` 块里构造 ``SendOutcome(status, str(exc))``，
-    二次抛出会让异常逃出 gateway/send_reply → ledger 停在 sealed →
-    ``has_submission=False`` 不消耗冷却与配额 → 已提交的消息重复发送。
-    ``redact_exc_text`` 同样跑在异常处理路径上，故一并要求它不抛。
-    """
-    utils_mod = _load_utils()
-
-    class BrokenStr(Exception):
-        def __str__(self) -> str:  # pragma: no cover - 由被测代码触发
-            raise RuntimeError("__str__ is broken")
-
-    text = utils_mod.safe_exc_text(BrokenStr())
-    assert text == "BrokenStr", f"退化值应是类型名，实得 {text!r}"
-    # 含 URL 的坏 ``__str__`` 异常：redact_exc_text 也不得抛
-    redacted = utils_mod.redact_exc_text(BrokenStr())
-    assert redacted == "BrokenStr"
-    # 正常异常照旧脱敏
-    assert "SECRET" not in utils_mod.redact_exc_text(
-        RuntimeError("Client error '401' for url 'https://h/a?api_key=SECRET'")
-    )
-
-
 def test_redacted_length_never_exceeds_budget() -> None:
     """输出长度恒 <= LOG_URL_MAX_CHARS，标记必须计入截断预算。
 

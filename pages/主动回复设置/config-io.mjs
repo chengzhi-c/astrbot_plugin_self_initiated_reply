@@ -124,7 +124,7 @@ export function createConfigIo(deps) {
 		if (e.navSaveState) {
 			if (state === "ok") e.navSaveState.textContent = "已保存";
 			else if (state === "error") e.navSaveState.textContent = "保存失败";
-			else if (state === "unknown") e.navSaveState.textContent = "状态未知";
+			else if (state === "unknown") e.navSaveState.textContent = "待刷新";
 			else if (state === "saving") e.navSaveState.textContent = "保存中";
 			else if (state === "") e.navSaveState.textContent = "已同步";
 		}
@@ -480,7 +480,7 @@ export function createConfigIo(deps) {
 			return;
 		}
 		if (state.requiresConfigRefresh) {
-			showToast(SAVE_UNKNOWN_MESSAGE);
+			showToast("请先刷新配置后重试");
 			return;
 		}
 		if (!state.configLoaded) {
@@ -557,7 +557,7 @@ export function createConfigIo(deps) {
 					});
 					// 与 markSaveUnknown 同一句话术：四个保存入口全被禁用时，
 					// 用户需要知道"为什么点不动"和"该做什么"。
-					setSaveState("保存状态未知", "unknown");
+					setSaveState("配置有更新，请刷新", "unknown");
 					showToast(`${errorText}，请刷新配置后重试`, true);
 					return;
 				}

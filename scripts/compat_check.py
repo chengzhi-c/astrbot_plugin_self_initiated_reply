@@ -449,6 +449,13 @@ def run_contract_checks() -> int:
 
     adapter = runtime_adapter.AstrBotRuntimeAdapter.from_host()
     problems = adapter.validate(soft=True)
+    if _active_tool_package() == TOOL_PACKAGE_FALLBACK:
+        import inspect
+
+        history_module = importlib.import_module("astrbot.core.agent.conversation_events")
+        writer_type = getattr(history_module, "ConversationEventWriter", None)
+        if not inspect.iscoroutinefunction(getattr(writer_type, "flush", None)):
+            failures.append("ConversationEventWriter.flush 缺失或不再异步，历史收尾 API 漂移")
     failures.extend(_denylist_gaps())
     failures.extend(_handler_signature_gaps())
     failures.extend(_runtime_api_gaps())

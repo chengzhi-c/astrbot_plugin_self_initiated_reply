@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
+
+import pytest
+
 from ._support import make_event
-from .host_stubs import with_plugin
+from .host_stubs import until, with_plugin
 
 UMO = "fake:group:123"
 
@@ -201,3 +206,230 @@ def test_mentions_of_other_people_reach_judge_context(tmp_path) -> None:
         assert text in prompt
 
     with_plugin(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("skip_direct", [True, False])
+@pytest.mark.parametrize("streaming", ["finish", "flag", "off", "tool", "media", "direct"])
+def test_direct_reply_defers_followup_and_rechecks_with_answer(
+    tmp_path, monkeypatch, skip_direct, streaming
+) -> None:
+    async def scenario(plugin, main):
+        ingress = sys.modules[f"{main.__package__}.message_ingress"]
+        plugin_state = sys.modules[f"{main.__package__}.plugin_state"]
+        clock = [1000.0]
+        monkeypatch.setattr(ingress, "now_ts", lambda: clock[0])
+        monkeypatch.setattr(plugin_state, "now_ts", lambda: clock[0])
+        monkeypatch.setattr(plugin._decision, "_clock", lambda: clock[0])
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        direct = make_event(message_str="@Bot 怎样安装？", sender_id="alice")
+        direct.is_at_or_wake_command = True
+        old_generation = plugin._gate.advance(UMO)
+
+        async def ordinary_reply():
+            await plugin.on_message(direct)
+            entered.set()
+            await finish.wait()
+            if streaming == "direct":
+                await direct.send(direct.plain_result("上传插件 ZIP 即可安装。"))
+                return
+            if streaming == "finish":
+                direct.set_result(direct.plain_result("我看一下。"))
+                await plugin.on_decorating_result(direct)
+                await direct.send(direct.get_result())
+                await plugin.on_after_message_sent(direct)
+                direct.clear_result()
+            direct.set_result(direct.plain_result("上传插件 ZIP 即可安装。"))
+            if streaming == "media":
+                await plugin.on_decorating_result(direct)
+            await direct.send(direct.get_result())
+            if streaming == "finish":
+                direct.get_result().set_result_content_type(
+                    ingress.ResultContentType.STREAMING_FINISH
+                )
+            elif streaming == "flag":
+                direct.set_extra("_streaming_finished", True)
+            elif streaming == "tool":
+                direct.set_extra(
+                    "_send_message_to_user_current_session_plain_texts", ["上传插件 ZIP 即可安装。"]
+                )
+            else:
+                if streaming == "media":
+                    direct.get_result().chain = []
+                await plugin.on_after_message_sent(direct)
+                direct.clear_result()
+
+        ordinary = asyncio.create_task(ordinary_reply())
+        try:
+            await entered.wait()
+            assert (plugin._gate.current(UMO) != old_generation) is skip_direct
+            clock[0] = 1001.0
+            await plugin.on_message(
+                make_event(message_str="我使用的是 Docker。", sender_id="alice")
+            )
+            state = plugin._state_for(UMO)
+            pending_generation = plugin._gate.current(UMO)
+            clock[0] = 1100.0
+            assert bool(plugin._decision.local_gate(state, force=False)) is skip_direct
+            finish.set()
+            await ordinary
+            assert (plugin._gate.current(UMO) != pending_generation) is skip_direct
+            clock[0] = 1101.0
+            assert bool(plugin._decision.local_gate(state, force=False)) is skip_direct
+            assert state.last_active_at == 1001.0
+            assert state.last_proactive_at == 0 and state.daily_count == 0
+            clock[0] = 1145.0
+            assert plugin._decision.local_gate(state, force=False) == ""
+            prompt = await plugin._decision.build_decision_prompt(UMO, state, "message_delay")
+            assert "我使用的是 Docker。" in prompt
+            assert ("上传插件 ZIP 即可安装。" in prompt) is skip_direct
+            replies = [record.text for record in state.recent if record.role == "assistant"]
+            assert replies.count("上传插件 ZIP 即可安装。") == int(skip_direct)
+        finally:
+            finish.set()
+            await ordinary
+
+    with_plugin(
+        tmp_path,
+        scenario,
+        enabled_message_trigger=False,
+        skip_after_direct_call=skip_direct,
+        abandon_stale_on_new_message=False,
+        min_silence_sec=45,
+        decision_history_min_messages=0,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "failure", "disabled"])
+def test_direct_reply_end_resumes_followup_check(tmp_path, outcome) -> None:
+    async def scenario(plugin, main):
+        plugin.settings.message_delay_sec = 0
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        checks = []
+
+        async def check_session(umo, **kwargs):
+            if not plugin._decision.local_gate(plugin._state_for(umo), force=False):
+                checks.append(umo)
+            return ""
+
+        plugin._scheduler._check_session = check_session
+
+        async def ordinary_reply():
+            event = make_event(message_str="@Bot 帮我看看")
+            event.is_at_or_wake_command = True
+            await plugin.on_message(event)
+            entered.set()
+            await finish.wait()
+            if outcome == "failure":
+                raise RuntimeError("ordinary reply failed")
+
+        ordinary = asyncio.create_task(ordinary_reply())
+        try:
+            await entered.wait()
+            await plugin.on_message(make_event(message_str="这里还有一条补充。"))
+            delay = plugin._delay_tasks[UMO]
+            await delay
+            assert checks == []
+            if outcome == "cancel":
+                ordinary.cancel()
+            else:
+                if outcome == "disabled":
+                    plugin.settings.skip_after_direct_call = False
+                finish.set()
+            await asyncio.gather(ordinary, return_exceptions=True)
+            await until(lambda: checks == [UMO])
+        finally:
+            finish.set()
+            await asyncio.gather(ordinary, return_exceptions=True)
+
+    with_plugin(tmp_path, scenario, min_silence_sec=0)
+
+
+@pytest.mark.parametrize("with_command", [False, True])
+def test_direct_followup_in_same_clock_tick_remains_eligible(
+    tmp_path, monkeypatch, with_command
+) -> None:
+    async def scenario(plugin, main):
+        ingress = sys.modules[f"{main.__package__}.message_ingress"]
+        plugin_state = sys.modules[f"{main.__package__}.plugin_state"]
+        monkeypatch.setattr(ingress, "now_ts", lambda: 1_700_000_000.0)
+        monkeypatch.setattr(plugin_state, "now_ts", lambda: 1_700_000_000.0)
+        monkeypatch.setattr(plugin._decision, "_clock", lambda: 1_700_000_000.0)
+        direct = make_event(message_str="@Bot 怎样安装？")
+        direct.is_at_or_wake_command = True
+        await asyncio.create_task(plugin.on_message(direct))
+        await until(lambda: not plugin._state_for(UMO).pending_direct_replies)
+        await plugin.on_message(make_event(message_str="补充：Docker 环境"))
+        if with_command:
+            await plugin.on_message(make_event(message_str="/unrelated_command"))
+        assert plugin._local_gate(UMO, plugin._state_for(UMO), force=False) == ""
+
+    with_plugin(tmp_path, scenario, enabled_message_trigger=False)
+
+
+def test_overlapping_direct_replies_resume_after_last_reply(tmp_path, monkeypatch) -> None:
+    async def scenario(plugin, main):
+        ingress = sys.modules[f"{main.__package__}.message_ingress"]
+        plugin_state = sys.modules[f"{main.__package__}.plugin_state"]
+        clock = [1000.0]
+        monkeypatch.setattr(ingress, "now_ts", lambda: clock[0])
+        monkeypatch.setattr(plugin_state, "now_ts", lambda: clock[0])
+        monkeypatch.setattr(plugin._decision, "_clock", lambda: clock[0])
+        scheduled = []
+        monkeypatch.setattr(
+            plugin._scheduler,
+            "schedule_delayed_check",
+            lambda umo, **kwargs: scheduled.append((umo, kwargs)),
+        )
+        entered = [asyncio.Event(), asyncio.Event()]
+        finish = [asyncio.Event(), asyncio.Event()]
+
+        async def ordinary_reply(index):
+            event = make_event(message_str=f"@Bot 问题{index}")
+            event.is_at_or_wake_command = True
+            await plugin.on_message(event)
+            entered[index].set()
+            await finish[index].wait()
+
+        ordinary = [asyncio.create_task(ordinary_reply(index)) for index in range(2)]
+        try:
+            for ready in entered:
+                await ready.wait()
+            clock[0] = 1001.0
+            await plugin.on_message(make_event(message_str="补充内容"))
+            await plugin.on_message(make_event(umo="fake:group:other", message_str="另一群的消息"))
+            state = plugin._state_for(UMO)
+            scheduled.clear()
+            clock[0] = 1100.0
+            finish[0].set()
+            await ordinary[0]
+            assert scheduled == []
+            assert plugin._decision.local_gate(state, force=False)
+            assert plugin._decision.local_gate(state, force=True) == ""
+            assert (
+                plugin._decision.local_gate(plugin._state_for("fake:group:other"), force=False)
+                == ""
+            )
+            plugin.settings.skip_after_direct_call = False
+            assert plugin._decision.local_gate(state, force=False) == ""
+            plugin.settings.skip_after_direct_call = True
+            finish[1].set()
+            await ordinary[1]
+            assert len(scheduled) == 1 and scheduled[0][0] == UMO
+            assert scheduled[0][1]["delay_sec"] == 201.0
+            clock[0] = 1145.0
+            assert plugin._decision.local_gate(state, force=False) == ""
+        finally:
+            for end in finish:
+                end.set()
+            await asyncio.gather(*ordinary)
+
+    with_plugin(
+        tmp_path,
+        scenario,
+        whitelist_sessions=[UMO, "fake:group:other"],
+        message_delay_sec=300,
+        min_silence_sec=45,
+        abandon_stale_on_new_message=True,
+    )

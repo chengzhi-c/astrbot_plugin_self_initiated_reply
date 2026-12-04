@@ -68,6 +68,8 @@ def _make_coordinator():
 
 
 class _Image:
+    prepared_source = ""
+
     def __init__(self, key: str, *, sticker: bool = False) -> None:
         self._key = key
         self.is_sticker = sticker
@@ -219,6 +221,8 @@ async def test_drop_older_than_clears_expired_sessions_only() -> None:
 
 
 class _PreparedImage:
+    is_sticker = False
+
     def __init__(self, payload: bytes) -> None:
         import base64
 
