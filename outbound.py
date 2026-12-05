@@ -12,8 +12,7 @@ FAILED_BEFORE_SUBMIT / UNKNOWN，加闸门与预算的 SUPPRESSED）、工具直
 from __future__ import annotations
 
 import asyncio
-import inspect
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,7 +37,7 @@ class OutboundGateway:
 
     def __init__(
         self,
-        sender: Callable[[Any], Any],
+        sender: Callable[[Any], Awaitable[Any]],
         *,
         max_direct_sends: int = 0,
         allow_direct: Callable[[], bool] | None = None,
@@ -63,7 +62,7 @@ class OutboundGateway:
         message: Any,
         *,
         kind: str = "reply",
-        sender: Callable[[Any], Any] | None = None,
+        sender: Callable[[Any], Awaitable[Any]] | None = None,
     ) -> OutboundResult:
         """Classify one outbound call and retain its evidence in the ledger."""
         is_direct = kind == "tool_direct"
@@ -112,9 +111,7 @@ class OutboundGateway:
         self._ledger.mark_in_flight(attempt)
         raw_result: Any = None
         try:
-            raw_result = send_message(message)
-            if inspect.isawaitable(raw_result):
-                raw_result = await raw_result
+            raw_result = await send_message(message)
         except asyncio.CancelledError:
             # 与下方 except Exception 同样分类为 UNKNOWN：提交状态未知，不得
             # 自动重试。**故意不重抛取消**——调用方分两类：

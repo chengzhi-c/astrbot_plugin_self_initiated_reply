@@ -505,10 +505,6 @@ def _snapshot_plugin_state(plugin: SelfInitiatedReplyPlugin) -> dict[str, Any]:
         },
         "gate": plugin._gate.snapshot(),
         "sessions": {key: list(state.recent) for key, state in plugin.sessions.items()},
-        # 与 whitelist_runtime_umos 同理：白名单变更经 _prune_session 会 pop 掉
-        # 非白名单会话的裁决条目，不同样快照的话回滚补不回来。
-        # record_decision 是整体替换而非原地改，浅拷贝即够。
-        "last_decisions": dict(plugin._last_decisions),
         "delay_umos": set(plugin._delay_tasks),
     }
 
@@ -540,7 +536,8 @@ async def _restore_plugin_state(
     snapshot: dict[str, Any],
     *,
     pruned: dict[str, Any] | None = None,
-    pruned_images: dict[str, Any] | None = None,
+    pruned_decisions: dict[str, Any] | None = None,
+    cleared_images: dict[str, tuple[Any, int]] | None = None,
     extra_delay_umos: set[str] | None = None,
     cleared_events: dict[str, tuple[Any, float, int]] | None = None,
 ) -> None:
@@ -552,8 +549,8 @@ async def _restore_plugin_state(
     抹掉。``replace`` 全程同步且紧跟快照，``pruned`` 的键必然都在快照里。
 
     ``cleared_events`` 仅含本次白名单或停用操作清掉的事件及失效后的代次。
-    窗口内又被失效或被新事件替换的条目不恢复。``pruned_images`` 是白名单收缩
-    前摘下的图片索引；只补当前仍缺席的键，保存期间新收的图不受影响。
+    窗口内又被失效或被新事件替换的条目不恢复。图片记录同样带清理后的代次；
+    裁决只补本次白名单替换摘下的条目，保留保存期间产生的新裁决。
     """
     # 原地恢复（保持 Settings 与容器对象身份）：组件构造时捕获的是这些
     # 对象本身的引用，属性重绑定会让它们继续写孤儿容器，回滚后该会话
@@ -567,14 +564,18 @@ async def _restore_plugin_state(
         kept = {umo for umo in values if session_whitelisted(umo, plugin.settings.whitelist)}
         if kept:
             plugin._whitelist_runtime_umos.setdefault(key, set()).update(kept)
-    # 原地 clear+update：scheduler 与 pipeline 持同一个 dict 引用，重绑定会让
-    # janitor 继续回收旧容器里的条目，回滚内容对不上。
-    restore_container_inplace(plugin._last_decisions, snapshot["last_decisions"])
+    for umo, decision in (pruned_decisions or {}).items():
+        plugin._last_decisions.setdefault(umo, decision)
     plugin._gate.restore(snapshot["gate"])
     if pruned:
         plugin.sessions.update(pruned)
-    if pruned_images:
-        plugin._coordinator.restore_images(pruned_images)
+    plugin._coordinator.restore_images(
+        {
+            umo: images
+            for umo, (images, generation) in (cleared_images or {}).items()
+            if plugin._gate.is_current(umo, generation)
+        }
+    )
     _restore_session_history(plugin, snapshot["sessions"])
     for umo, (event, active_at, generation) in (cleared_events or {}).items():
         if (
@@ -636,7 +637,8 @@ async def _apply_config_updates(
     # 被白名单变更摘下的会话状态（键 → 原对象）。必须在回滚路径可见，
     # 故声明在 try 之外；见 _restore_plugin_state 的 pruned 参数。
     pruned: dict[str, Any] = {}
-    pruned_images: dict[str, Any] = {}
+    pruned_decisions: dict[str, Any] = {}
+    cleared_images: dict[str, tuple[Any, int]] = {}
     window_delay_umos: set[str] = set()
     cleared_events: dict[str, tuple[Any, float, int]] = {}
     try:
@@ -658,14 +660,26 @@ async def _apply_config_updates(
                 for umo, event in plugin._last_events.items()
                 if umo in plugin._last_event_at
             }
-            # 被移出白名单的会话连图片索引一起被 clear_session 摘掉，先留一份；
-            # 回滚时这些键如果仍然缺席就补回去，保存期间新收的图不受影响。
-            pruned_images = plugin._coordinator.snapshot_images()
+            images = plugin._coordinator.snapshot_images()
+            decisions = dict(plugin._last_decisions)
             pruned = plugin._whitelist.replace(new_settings.whitelist)
+            pruned_decisions = {
+                umo: decision
+                for umo, decision in decisions.items()
+                if umo not in plugin._last_decisions
+            }
             for umo, (event, active_at) in events.items():
                 if umo not in plugin._last_events:
                     # replace 已 prune 代次；临时 token 区分随后发生的 invalidate/prune。
                     cleared_events[umo] = (event, active_at, plugin._gate.advance(umo))
+            for umo, values in images.items():
+                if umo not in plugin._recent_image_events:
+                    generation = (
+                        cleared_events[umo][2]
+                        if umo in cleared_events
+                        else plugin._gate.advance(umo)
+                    )
+                    cleared_images[umo] = (values, generation)
         if vision_changed:
             plugin._vision.clear_parsers()
         if updates:
@@ -687,11 +701,11 @@ async def _apply_config_updates(
             plugin.runtime_enabled = new_settings.enabled
             if not new_settings.enabled:
                 window_delay_umos = set(plugin._delay_tasks)
-                if not pruned_images:
-                    # 停用会经 invalidate→clear_session 摘掉全部图片索引，回滚要能补回。
-                    pruned_images = plugin._coordinator.snapshot_images()
             await apply_enabled_topology(
-                plugin, enabled=new_settings.enabled, cleared_events=cleared_events
+                plugin,
+                enabled=new_settings.enabled,
+                cleared_events=cleared_events,
+                cleared_images=cleared_images,
             )
         elif plugin.runtime_enabled:
             plugin._scheduler.ensure_image_cleanup()
@@ -739,7 +753,8 @@ async def _apply_config_updates(
                     plugin,
                     snapshot,
                     pruned=pruned,
-                    pruned_images=pruned_images,
+                    pruned_decisions=pruned_decisions,
+                    cleared_images=cleared_images,
                     extra_delay_umos=window_delay_umos,
                     cleared_events=cleared_events,
                 )
@@ -747,7 +762,13 @@ async def _apply_config_updates(
         )
         raise
     finally:
-        for umo, (_event, _active_at, generation) in cleared_events.items():
+        cleared_generations = {
+            umo: generation for umo, (_event, _active_at, generation) in cleared_events.items()
+        }
+        cleared_generations.update(
+            {umo: generation for umo, (_images, generation) in cleared_images.items()}
+        )
+        for umo, generation in cleared_generations.items():
             if not session_whitelisted(umo, plugin.settings.whitelist) and plugin._gate.is_current(
                 umo, generation
             ):

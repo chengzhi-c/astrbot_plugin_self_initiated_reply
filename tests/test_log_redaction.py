@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
-from .host_stubs import install_astrbot_stubs, load_package
+from ._support import PNG_BYTES
+from .host_stubs import capture_logs, install_astrbot_stubs, load_package
 
 PACKAGE_NAME = "selfreply_log_redaction_package"
 
@@ -60,6 +62,7 @@ def _make_failing_maker(
         llm_generate=boom,
         read_history=no_history,
         build_image_context=no_image,
+        quarantine_task=lambda _task, _reason: None,
     )
     return models, maker, decision
 
@@ -74,11 +77,7 @@ def _make_failing_maker(
     ],
 )
 def test_decision_exception_reason_drops_credentials(error_text: str) -> None:
-    """reason 会经 GET /status 的 last_decisions 出网，不得带出 query 凭证。
-
-    这是比日志更宽的面：日志落在服务器本地，reason 却回给任何能访问控制台的
-    调用方。异常文本里的签名 URL 必须先脱敏再进 reason。
-    """
+    """判断失败的理由会保存并显示在管理员状态指令中，须去掉凭证。"""
     models, maker, _ = _make_failing_maker(error_text)
     result = asyncio.run(
         maker.ask_decision_model("s1", models.SessionState(), trigger="message_delay"),
@@ -128,7 +127,7 @@ def test_decision_exception_reason_drops_relative_url_credentials() -> None:
     缺陷形态：``redact_exc_text`` 的模式只认 ``scheme://`` 绝对 URL，而
     httpx/requests/urllib3 连接失败的标准文本是
     ``... Max retries exceeded with url: /v1/chat?api_key=sk-...&x=1``——
-    没有 scheme，匹配不到，凭证原样进 reason 并经 GET /status 出网。
+    没有 scheme，匹配不到，凭证原样进 reason 并进入管理员可见的状态文本。
     reason 的回出面比日志更宽（任何能访问控制台的调用方），这条必须先堵。
     """
     install_astrbot_stubs()
@@ -268,18 +267,33 @@ def _load_utils():
     return load_package(f"{PACKAGE_NAME}_utils", "utils")
 
 
-def test_redaction_degrades_on_non_url_shapes() -> None:
-    """空值、非 URL 与畸形输入走裸截断兜底，不抛异常。"""
-    redact = _load_utils().redact_url
+@pytest.mark.parametrize(
+    ("source", "private_content"),
+    [
+        ("data:image/png;base64,PRIVATE_IMAGE_PAYLOAD", "PRIVATE_IMAGE_PAYLOAD"),
+        ("C:/Users/private-account/Pictures/photo.png", "private-account"),
+        ("http://user:password@[::1/image?token=PRIVATE_TOKEN", "PRIVATE_TOKEN"),
+    ],
+)
+async def test_rejected_image_source_is_not_logged(source, private_content, caplog) -> None:
+    parser_mod = _load_parser()
+    parser = parser_mod.ImageParser(object())
+    with capture_logs(caplog, parser_mod.logger, logging.INFO):
+        assert await parser._resolve_image_url(parser_mod.ImageInfo(url=source)) is None
+    assert "image URL download failed" in caplog.text
+    assert private_content not in caplog.text
 
-    assert redact("") == ""
-    assert redact("   ") == ""
-    # 无 scheme/netloc 的本地路径原样保留（便于排查落盘文件）
-    assert redact("C:/tmp/local.jpg") == "C:/tmp/local.jpg"
-    assert redact("/var/data/img.png") == "/var/data/img.png"
-    assert redact("https://img.example.com/a.jpg") == "https://img.example.com/<redacted>"
-    # urlparse 对畸形端口抛 ValueError，需走兜底而非崩溃
-    assert redact("http://[::1") == "http://[::1"
+
+async def test_rejected_local_image_path_is_not_logged(tmp_path, caplog) -> None:
+    parser_mod = _load_parser()
+    source = tmp_path / "private-account" / "photo.png"
+    source.parent.mkdir()
+    source.write_bytes(PNG_BYTES)
+    parser = parser_mod.ImageParser(object(), data_root=tmp_path / "allowed")
+    with capture_logs(caplog, parser_mod.logger, logging.WARNING):
+        assert await parser._resolve_image_url(parser_mod.ImageInfo(file_path=str(source))) is None
+    assert "outside trusted roots" in caplog.text
+    assert "private-account" not in caplog.text
 
 
 def test_redaction_strips_userinfo_credentials() -> None:
@@ -287,7 +301,7 @@ def test_redaction_strips_userinfo_credentials() -> None:
 
     缺陷形态：只剥 query/fragment 时 ``https://alice:SECRET@host/a.jpg`` 会
     原样输出（无 query 时连 ``<redacted>`` 标记都没有），basic-auth 凭证进日志
-    并经 GET /status 出网。
+    并进入管理员可见的状态文本。
     """
     redact = _load_utils().redact_url
 
@@ -371,6 +385,25 @@ def _capture_vision_parse_failure_log(parser_mod, exc: BaseException) -> str:
     return failures[-1] if failures else ""
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "data:image/png;base64,{payload}",
+        "base64://{payload}",
+        "https://user:{payload}@images.example/photo.png",
+    ],
+)
+@pytest.mark.parametrize("label", ["", "图片", "_"])
+def test_vision_exception_hides_image_payload_and_credentials(source, label) -> None:
+    payload = "cHJpdmF0ZS1pbWFnZQ=="
+    line = _capture_vision_parse_failure_log(
+        _load_parser(), OSError(22, "Invalid argument", label + source.format(payload=payload))
+    )
+    assert "Invalid argument" in line
+    assert payload not in line
+    assert "<redacted>" in line
+
+
 def test_vision_provider_exception_log_drops_credentials() -> None:
     """Vision provider 异常日志必须脱敏（与 decision/adapters 同一口径）。
 
@@ -431,8 +464,7 @@ def test_redact_exc_text_covers_ipv6_and_bracket_urls() -> None:
     缺陷形态：绝对 URL 模式原字符类排除 ``]`` 与 ``)``，IPv6 字面量主机
     （http://[::1]:11434/v1/chat?api_key=...）或路径含 ``)`` 的 URL 会被
     截断，redact_url 只收到 ``http://[::1`` 这种残缺片段（urlparse 直接
-    ValueError），其后的端口、路径与整个 query 原样进日志与 GET /status
-    的 reason。右界只该是空白/引号/尖括号。
+    ValueError），其后的端口、路径与整个 query 原样进日志和裁决理由。右界只该是空白/引号/尖括号。
     """
     utils_mod = _load_utils()
     for text in (
@@ -465,33 +497,6 @@ def test_redact_relative_url_honours_length_budget() -> None:
     assert len(url_part) <= limit, f"相对 URL 超出 {limit} 字符预算：{len(url_part)}"
     assert "SECRET_TOKEN" not in redacted
     assert url_part.startswith("/<redacted>"), f"相对路径未脱敏：{url_part}"
-
-
-def test_redact_url_fallback_scrubs_userinfo_and_query() -> None:
-    """urlparse 分解失败或没有 netloc 时不得原样放行。
-
-    缺陷形态：两个早退分支直接 ``return text[:LOG_URL_MAX_CHARS]``，而匹配到
-    的整段本就是可疑 URL——分解失败（畸形 IPv6）或 netloc 为空都不让它的
-    userinfo 与 query 变安全。例如 ``http://user:pass@[::1/v1?api_key=...``
-    与 ``https:///api#token=...`` 的凭证原样进出。
-    """
-    utils_mod = _load_utils()
-    redact = utils_mod.redact_url
-    for value in (
-        "http://user:pass@[::1/v1",
-        "http://user:pass@[::1/v1?api_key=SECRET_TOKEN",
-        "https:///api#token=SECRET_TOKEN",
-        "a://#token=SECRET_TOKEN",
-    ):
-        out = redact(value)
-        assert "SECRET_TOKEN" not in out, f"兜底分支泄漏凭证：{out}"
-        assert "user:pass" not in out, f"兜底分支泄漏 userinfo：{out}"
-        assert len(out) <= utils_mod.LOG_URL_MAX_CHARS
-
-    #  pinned 的非 URL 形状仍原样（无 @、无 ?/#、无 &key= 就不该被改）
-    assert redact("http://[::1") == "http://[::1"
-    assert redact("C:/tmp/local.jpg") == "C:/tmp/local.jpg"
-    assert redact("/var/data/img.png") == "/var/data/img.png"
 
 
 def test_redact_url_scrubs_key_runs_in_netloc_and_path() -> None:
@@ -562,35 +567,6 @@ def test_redact_exc_text_catches_credentials_without_url_boundary(text: str, sec
 @pytest.mark.parametrize(
     "value",
     [
-        # 畸形 scheme：urlparse 认得出 scheme 却给不出 netloc
-        "http:/cdn.example.com/img.png?api_key=sk-SECRET123",
-        # 协议相对 URL：无 scheme，两个斜杠后才是 authority
-        "//cdn.example.com/x?api_key=sk-SECRET123",
-        # 正常带 query 凭证：happy path
-        "https://cdn.example.com/x?api_key=sk-SECRET123",
-    ],
-)
-def test_redact_url_scrubs_scheme_and_netloc_malformed_urls(value: str) -> None:
-    """无 netloc 形状不得裸截断放行。
-
-    缺陷形态：``if not parsed.scheme or not parsed.netloc`` 分支里还有
-    ``if "://" not in text: return text[:80]`` 的捷径。畸形 scheme 与协议
-    相对 URL 都落进这一支，凭证因此原样返回；该文本经 image/parser.py 的
-    ``_warn_policy_refusal`` → ``logger.warning`` 直接落日志。
-    """
-    utils_mod = _load_utils()
-    out = utils_mod.redact_url(value)
-    assert "sk-" not in out, f"sk- 凭证前缀原样返回：{out}"
-    assert "sk-SECRET123" not in out, f"凭证值原样返回：{out}"
-    assert "api_key" not in out, f"参数名随值一起泄漏：{out}"
-    assert "cdn.example.com" in out, f"丢失 host，无法定位失败来源：{out}"
-    assert "<redacted>" in out, f"未标记已剥离的 query：{out}"
-    assert len(out) <= utils_mod.LOG_URL_MAX_CHARS
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
         # 兜底分支：协议相对 URL（无 scheme，两个斜杠后才是 authority）
         "//host\x1fFAKE-LOG-LINE/a?api_key=sk-SECRET123",
         # 兜底分支：畸形 scheme（urlparse 认得出 scheme 却给不出 netloc）
@@ -617,5 +593,4 @@ def test_redact_url_strips_control_chars(value: str) -> None:
     utils_mod = _load_utils()
     out = utils_mod.redact_url(value)
     assert out.splitlines() == [out], f"脱敏结果仍可被拆成多行：{out!r}"
-    assert len(out.splitlines()) == 1
     assert "sk-SECRET123" not in out

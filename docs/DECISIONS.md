@@ -82,8 +82,14 @@ GET `/config` 返回 panel 键、`runtime_enabled`、`decision_prompt_default` �
 并让执行和结果仍属于同一次回复。
 
 图片上下文按本轮活动时间筛选，再去重和限数。`recorder_bridge` 按平台与消息 ID 查图时，
-多图记录必须匹配 URL；单图记录可以取唯一组件。
+只复用与当前图片 URL 完全匹配的组件；缺少 URL 或未匹配时使用当前消息的图片来源。
 本地图片读取统一校验允许根目录。
+
+主模型识图开启且 `vision_provider_id` 留空时，缓存原图通过 `ProviderRequest.image_urls`
+交给宿主主 Agent，与聊天上下文在同一次回复中处理，沿用主动回复模型和请求钩子。
+请求持有原图的 `base64://` 内容，兼容 AstrBot 4.23+，缓存文件过期清理后仍可读取。
+明确指定独立识图 Provider 时，使用该 Provider 生成描述；判断识图仍使用描述上下文。
+读取图片上下文前等待本会话、本轮活动时间以内的来源准备，等待取消与共享缓存任务分离。
 
 远程图片通过 `httpx`、`httpcore` 固定地址传输：每次请求解析并校验 IP，连接使用该 IP，
 原 hostname 用于 Host 与 TLS SNI；关闭环境代理，重定向逐跳重新校验。DNS、连接和读取

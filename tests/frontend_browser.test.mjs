@@ -1756,6 +1756,9 @@ test("backend field errors paint the offending number control", async ({ page })
   await expect(page.locator("#cooldownInputError")).toContainText("cooldown_sec 必须是整数");
   await expect(page.locator("#cooldownInput")).toHaveAttribute("aria-invalid", "true");
   await expect(page.locator("#cooldownInput")).toBeFocused();
+  await expect(page.locator("#cooldownInput")).toHaveAccessibleDescription(
+    /0 不限制，按会话计时.*cooldown_sec 必须是整数/,
+  );
   expect(errors).toEqual([]);
 });
 

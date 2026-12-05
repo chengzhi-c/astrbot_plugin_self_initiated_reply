@@ -480,7 +480,10 @@ def test_whitelist_rollback_keeps_sessions_first_seen_during_save(tmp_path, acti
 
 
 @pytest.mark.parametrize("intervening_check", [False, True])
-def test_failed_remove_command_restores_other_adapter_followup(tmp_path, intervening_check) -> None:
+@pytest.mark.parametrize("has_event", [False, True])
+def test_failed_remove_command_restores_other_adapter_followup(
+    tmp_path, intervening_check, has_event
+) -> None:
     """裸群号删除失败时，另一适配器的待回复消息和检查仍可继续。"""
 
     async def scenario(plugin, main):
@@ -499,6 +502,8 @@ def test_failed_remove_command_restores_other_adapter_followup(tmp_path, interve
         active_at = plugin._last_event_at[other]
         image = SimpleNamespace(prepared_source="data:image/png;base64,aW1hZ2U=")
         plugin._coordinator.capture_images(other, active_at, [image])
+        if not has_event:
+            plugin._coordinator.clear_event(other)
         original_sync = plugin._whitelist._sync_whitelist
         calls = 0
 
@@ -525,9 +530,13 @@ def test_failed_remove_command_restores_other_adapter_followup(tmp_path, interve
             assert other not in plugin._recent_image_events
             assert other not in plugin._delay_tasks
             return
+        assert plugin._recent_image_events[other][0][1] == [image]
+        if not has_event:
+            assert other not in plugin._last_events
+            assert other not in plugin._delay_tasks
+            return
         assert plugin._last_events.get(other) is other_event
         assert plugin._last_event_at[other] == active_at
-        assert plugin._recent_image_events[other][0][1] == [image]
         assert plugin._delay_tasks[other] is not other_task
         assert not plugin._delay_tasks[other].done()
         assert (

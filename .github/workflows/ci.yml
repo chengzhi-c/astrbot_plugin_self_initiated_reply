@@ -83,7 +83,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]"
+        run: |
+          pip install ".[dev]"
+          python -I -c "import astrbot_plugin_self_initiated_reply"
       - name: Mypy
         run: mypy
 
@@ -100,11 +102,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install ".[dev]"
       - name: Test
         # 覆盖率用路径方式（.）追踪：本插件动态加载模块，按模块名 cov 取不到。
         # fail_under 门槛见 pyproject [tool.coverage.report]。
-        run: pytest --cov=. --cov-report=term-missing --cov-report=xml
+        run: python -m pytest --cov=. --cov-report=term-missing --cov-report=xml
       - name: Upload coverage artifact
         # 覆盖率产物只留 3.12 一份：无 job 消费它，三份全传只是占存储。
         if: matrix.python-version == '3.12'

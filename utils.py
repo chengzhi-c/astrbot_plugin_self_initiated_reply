@@ -15,6 +15,7 @@ import inspect
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlparse
@@ -91,11 +92,6 @@ _AUTHORITY_KEY_RUN = re.compile(r"[&;][^\s/]*=")
 # C1（0x80–0x9F）、U+2028 / U+2029 与 C0 同样能把一行拆成两行：``str.splitlines``
 # 与 ``\s`` 都把它们当换行，只挡 C0 时 U+2028 仍可伪造后续日志行。
 _LOG_CONTROL_REMOVAL = dict.fromkeys((*range(0x20), 0x7F, *range(0x80, 0xA0), 0x2028, 0x2029))
-# 有 scheme 但缺 ``//`` 的畸形 URL（``http:/host/p?key=...``）与协议相对 URL：
-# urlparse 都给不出 netloc，落入兜底分支。这类形状必须按 URL 处理（path 也要
-# 抹掉），不能当本地路径原样放行。scheme 至少两个字符：单字母 ``C:`` 是
-# Windows 盘符；``data:`` 这类不带 ``/`` 的 opaque scheme 也不是本模式。
-_URL_SHAPED_PATTERN = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]+:/|//)")
 # 判断模型 reason 的长度上限，供日志及本会话 status 指令使用。
 DECISION_REASON_MAX_CHARS = 200
 # UMO（unified message object）为 platform:message_type:session_id 三段式。
@@ -105,7 +101,7 @@ _UMO_PARTS = 3
 # 字符类刻意不收 `)` 与 `]`：IPv6 字面量主机的 `]`（http://[::1]:11434/...?
 # api_key=...）或路径里的 `)` 会截断匹配，query 凭证原样幸存；而把两者放进
 # 类内只可能多吞一个紧随其后的散文括号，与既有的 `,`/`.` 同罪。
-_EXCEPTION_URL_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+_EXCEPTION_URL_PATTERN = re.compile(r"(?:data:[^,\s'\"<>]*,|[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s'\"<>]+")
 
 # 同上的**相对路径**形态：urllib3 的 MaxRetryError 把请求 URL 拆成
 # "... Max retries exceeded with url: /v1/chat?api_key=sk-...&x=1 (Caused by ...)"，
@@ -133,83 +129,13 @@ _USERINFO_PATTERN = re.compile(r"(?<![\w/])[^\s'\"<>@/:]+:[^\s'\"<>@/]+@")
 
 
 def _redact_relative_url(text: str) -> str:
-    """相对路径 URL：保留 host:port，路径与 query/fragment 一律抹掉。
-
-    与 ``redact_url`` 分开是因为后者要求 scheme+netloc，路径形态会被它原样
-    放行（只截断），凭证因此漏出去。截断预算与 ``redact_url`` 同一口径：
-    这段文本同样用于日志及裁决理由。
-    """
+    """SDK 异常中的相对请求 URL：保留 host:port，隐藏路径和查询参数。"""
     authority = text.split("/", 1)[0]
     return (
         authority[: LOG_URL_MAX_CHARS - len(_REDACTED_PATH_MARK) - len(_REDACTED_QUERY_MARK)]
         + _REDACTED_PATH_MARK
         + _REDACTED_QUERY_MARK
     )
-
-
-def strip_log_control(text: Any) -> str:
-    """日志插值前的控制字符剔除：换行能把一条日志拆成两行（伪造后续记录）。"""
-    return str(text if text is not None else "").translate(_LOG_CONTROL_REMOVAL)
-
-
-def _redact_url_fallback(text: str) -> str:
-    """urlparse 分解不了（畸形 IPv6 等）或没有 netloc 时的脱敏兜底。
-
-    与 happy path 同一口径：去 userinfo、路径、query/fragment 与 ``&key=`` 运行、
-    截断到 ``LOG_URL_MAX_CHARS``。全部按字符串边界做，不依赖 urlparse——
-    分解失败恰恰是最需要脱敏的形状（残缺 IPv6 主机带着 userinfo 与 query）。
-    本地路径与 opaque scheme 没有 authority 可剥，只抹凭证承载面、保留文件名
-    （``redact_url`` 的调用方也传落盘路径，日志要能定位到具体文件）。
-    """
-    # C0 控制字符先剔除再按字符边界重拼：\n / \r 原样落到 logger 输出会把
-    # 一条日志变成两条（伪造行），其余 C0 在 URL 里没有合法含义。
-    text = text.translate(_LOG_CONTROL_REMOVAL)
-    if not _URL_SHAPED_PATTERN.match(text):
-        cut = len(text)
-        for mark in ("?", "#"):
-            index = text.find(mark)
-            if index != -1:
-                cut = min(cut, index)
-        head = text[:cut]
-        # userinfo 只在第一个路径分隔符之前才算 userinfo。
-        slash = head.find("/")
-        at = head.rfind("@", 0, slash if slash != -1 else len(head))
-        if at != -1:
-            head = head[at + 1 :]
-        key_run = _AUTHORITY_KEY_RUN.search(head)
-        if key_run:
-            head = head[: key_run.start()]
-        suffix = _REDACTED_QUERY_MARK if cut < len(text) else ""
-        return head[: LOG_URL_MAX_CHARS - len(suffix)] + suffix
-    scheme_end = text.find("://")
-    if scheme_end != -1:
-        authority_start = scheme_end + 3
-    elif text.startswith("//"):
-        # 协议相对 URL（``//host/path?key=...``）没有 scheme，authority 从
-        # 第二根斜杠之后开始；否则 host 会被当成空 authority 丢掉。
-        authority_start = 2
-    else:
-        # 畸形 scheme（``http:/host/path?key=...``）：urlparse 认得出 scheme
-        # 却给不出 netloc，按 ``:/`` 切出 host 仍能保留失败对象。
-        colon = text.find(":/")
-        authority_start = colon + 2 if colon > 0 else 0
-    authority_end = len(text)
-    for mark in ("/", "?", "#"):
-        index = text.find(mark, authority_start)
-        if index != -1:
-            authority_end = min(authority_end, index)
-    authority = text[authority_start:authority_end]
-    at = authority.rfind("@")
-    if at != -1:
-        authority = authority[at + 1 :]
-    key_run = _AUTHORITY_KEY_RUN.search(authority)
-    if key_run:
-        authority = authority[: key_run.start()]
-    prefix = text[:authority_start]
-    has_path = authority_end < len(text) and text[authority_end] == "/"
-    has_query = "?" in text[authority_end:] or "#" in text[authority_end:] or key_run is not None
-    suffix = (_REDACTED_PATH_MARK if has_path else "") + (_REDACTED_QUERY_MARK if has_query else "")
-    return (prefix + authority)[: LOG_URL_MAX_CHARS - len(suffix)] + suffix
 
 
 def redact_url(value: str) -> str:
@@ -222,19 +148,14 @@ def redact_url(value: str) -> str:
     try:
         parsed = urlparse(text)
     except ValueError:
-        # 原样返回等于把 userinfo 与 query 一起放行：分解失败不改变这段文本
-        # 可疑的事实，改走同口径的边界兜底。
-        return _redact_url_fallback(text)
-    if not parsed.scheme or not parsed.netloc:
-        # 无 netloc 不等于「不是 URL」：``http:/host/p``（畸形 scheme）与
-        # ``//host/p``（协议相对）都能带 query 凭证，统一走边界兜底。
-        return _redact_url_fallback(text)
+        return "<redacted>"
+    # 拒绝来源可能是内嵌图片或本地路径，不能把它们当普通文本写入日志。
+    if not parsed.scheme or not parsed.netloc or parsed.scheme in {"data", "base64"}:
+        return "<redacted>"
     # netloc 含 user:password@ 形态的 userinfo，必须去掉；从 netloc 尾部截取
     # 而非拼 hostname+port：后者要处理 IPv6 方括号，且 ``parsed.port`` 对
     # 越界/非数字端口抛 ValueError，本函数跑在异常处理路径上。
-    # netloc 还可能是 urlparse 不剥离的 C0（``\x0b``/``\x00``/``\x7f``），
-    # 不剔除就能把一条日志拆成两行。
-    netloc = parsed.netloc.rsplit("@", 1)[-1].translate(_LOG_CONTROL_REMOVAL)
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
     # ``&key=`` / ``;key=`` 运行可能落在 netloc（urlparse 不把它们归进 query）。
     key_run = _AUTHORITY_KEY_RUN.search(netloc)
     if key_run:
@@ -350,17 +271,52 @@ async def build_history_text(
         else:
             host_keys = [(item.role, collapse_whitespace(item.text)) for item in host_records]
             cursor = 0
-            for index, item in enumerate(records):
+            matched_positions = []
+            for item in records:
                 try:
                     pos = host_keys.index((item.role, collapse_whitespace(item.text)), cursor)
                 except ValueError:
-                    # 首个未匹配项之后保留本地顺序，避免把新的重复短句并回旧消息。
-                    host_records.extend(records[index:])
                     break
-                host_records[pos] = item
+                matched_positions.append(pos)
                 cursor = pos + 1
+            # 只合并延伸到宿主最后一轮的重叠，避免把新问题并回同文的旧问题。
+            if any(item.role == "user" for item in host_records[cursor:]):
+                matched_positions.clear()
+                cursor = 0
+            for index, pos in enumerate(matched_positions):
+                host_records[pos] = records[index]
+            pending = records[len(matched_positions) :]
+            # 宿主保存整篇答案，本地保存实际发送的各段；保留本地发送位置。
+            local_answers = [part for part in pending if part.role == "assistant"]
+            for host_index in range(len(host_records) - 1, cursor - 1, -1):
+                host_item = host_records[host_index]
+                if host_item.role != "assistant":
+                    continue
+                for answer_index in range(len(local_answers) - 1, -1, -1):
+                    matched = _matching_sent_parts(host_item.text, local_answers[answer_index:])
+                    if matched:
+                        del host_records[host_index]
+                        del local_answers[answer_index : answer_index + matched]
+                        break
+            host_records.extend(pending)
             records = host_records
     return format_message_records(records, limit=limit)
+
+
+def _matching_sent_parts(text: str, parts: list[MessageRecord]) -> int:
+    """按发送顺序匹配整篇答案，允许段间插话和分段边界标点清理。"""
+    remaining = "".join(text.split())
+    for count, item in enumerate(parts, 1):
+        part = "".join(item.text.split())
+        pos = remaining.find(part)
+        if pos < 0 or any(
+            not unicodedata.category(char).startswith("P") for char in remaining[:pos]
+        ):
+            return 0
+        remaining = remaining[pos + len(part) :]
+        if all(unicodedata.category(char).startswith("P") for char in remaining):
+            return count
+    return 0
 
 
 _MISSING = object()
@@ -829,13 +785,6 @@ def cap_command_reply(text: str, max_chars: int) -> str:
 
 def count_text_records(records: list[MessageRecord]) -> int:
     return sum(1 for item in records if str(item.text or "").strip())
-
-
-def latest_user_text(records: list[MessageRecord]) -> str:
-    for item in reversed(records):
-        if item.role == "user" and item.text.strip():
-            return item.text.strip()
-    return ""
 
 
 def should_ignore_event(

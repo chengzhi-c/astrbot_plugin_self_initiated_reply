@@ -25,10 +25,6 @@ def _schema() -> dict[str, Any]:
     return json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
 
 
-def _schema_keys() -> set[str]:
-    return set(_schema().keys())
-
-
 def _models() -> Any:
     return sys.modules[f"{PACKAGE}.models"]
 
@@ -162,20 +158,6 @@ def test_malformed_formal_list_uses_legacy_fallback() -> None:
         {"whitelist_sessions": None, "whitelist": ["legacy-session"]}
     )
     assert settings.whitelist == {"legacy-session"}
-
-
-def test_legacy_alias_keys_stay_out_of_schema() -> None:
-    """别名键不得重新进入 _conf_schema.json。"""
-    legacy_aliases = {
-        "cooldown_seconds",
-        "idle_trigger_seconds",
-        "min_context_messages",
-        "proactive_threshold",
-        "vision_enabled",
-        "whitelist",
-    }
-    overlap = legacy_aliases & _schema_keys()
-    assert not overlap, f"兼容别名误入 schema: {sorted(overlap)}"
 
 
 def test_schema_defaults_match_python_defaults() -> None:

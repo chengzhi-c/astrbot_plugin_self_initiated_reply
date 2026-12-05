@@ -12,7 +12,6 @@ from astrbot.api import logger
 from ..adapters import AstrBotBridge
 from ..models import PLUGIN_ID, Settings
 from ..session_coordinator import SessionCoordinator
-from ..session_gate import SessionGate
 from ..utils import redact_exc_text
 from ._support import (
     MAX_FREEZE_BUDGET_SEC,
@@ -36,10 +35,9 @@ class VisionService:
         source_cache_dir: Path,
         data_root: Path,
         coordinator: SessionCoordinator,
-        gate: SessionGate,
         is_stopping: Callable[[], bool],
-        track_background_task: Callable[[Coroutine[Any, Any, None]], Any],
-        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
+        track_background_task: Callable[[Coroutine[Any, Any, None]], asyncio.Task[Any] | None],
+        quarantine_task: Callable[[asyncio.Task[Any], str], None],
     ) -> None:
         self._settings = settings
         self._bridge = bridge
@@ -47,15 +45,21 @@ class VisionService:
         self._source_cache_dir = source_cache_dir
         self._data_root = data_root
         self._coordinator = coordinator
-        self._gate = gate
         self._is_stopping = is_stopping
         self._track_background_task = track_background_task
         self._quarantine_task = quarantine_task
         self._parsers: dict[str, ImageParser] = {}
+        self._captures: dict[asyncio.Task[Any], tuple[str, float]] = {}
 
     def clear_parsers(self) -> None:
         """Discard parser instances after a Vision configuration change."""
         self._parsers.clear()
+
+    def cancel_captures(self, umo: str) -> None:
+        """会话清理时取消在途图片；新消息不丢弃之前的图片。"""
+        for task, (session, _active_at) in self._captures.items():
+            if session == umo and not task.cancelling():
+                task.cancel()
 
     def get_image_parser(self, provider_id: str = "") -> ImageParser | None:
         if not self._settings.vision_enabled:
@@ -79,38 +83,56 @@ class VisionService:
         self,
         umo: str,
         *,
-        generation: int,
         active_at: float,
         images: list[ImageInfo],
     ) -> None:
         """Snapshot expiring local sources, then freeze images in a tracked task."""
-        parser = self.get_image_parser()
-        if parser is not None:
+        snapshot_ready = asyncio.Event()
+
+        async def capture_sources() -> None:
             try:
-                await parser.snapshot_local_sources(images)
+                parser = self.get_image_parser()
+                if parser is not None:
+                    await parser.snapshot_local_sources(images)
             except Exception as exc:
                 logger.debug(
                     "[%s] local image snapshot stage failed: %s",
                     PLUGIN_ID,
                     redact_exc_text(exc),
                 )
-        self._track_background_task(
-            self._freeze_images(
+            finally:
+                snapshot_ready.set()
+            await self._freeze_images(
                 umo,
-                generation=generation,
                 active_at=active_at,
                 images=images,
             )
-        )
+
+        task = self._track_background_task(capture_sources())
+        if task is None:
+            return
+        self._captures[task] = (umo, active_at)
+
+        def finish_capture(task: asyncio.Task[Any]) -> None:
+            self._captures.pop(task)
+            snapshot_ready.set()
+
+        task.add_done_callback(finish_capture)
+        try:
+            await snapshot_ready.wait()
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
 
     async def _freeze_images(
         self,
         umo: str,
         *,
-        generation: int,
         active_at: float,
         images: list[ImageInfo],
     ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
         try:
             parser = self.get_image_parser()
             if parser is None:
@@ -129,7 +151,7 @@ class VisionService:
             per_image = self._settings.vision_timeout_sec * 2.0
             budget = max(5.0, min(MAX_FREEZE_BUDGET_SEC, waves * per_image + 5.0))
             prepared = await asyncio.wait_for(parser.prepare_batch(images), timeout=budget)
-            if self._is_stopping() or not self._gate.is_current(umo, generation):
+            if self._is_stopping() or task.cancelling():
                 return
             cached_images = [image for image, ok in zip(images, prepared, strict=True) if ok]
             if not cached_images:
@@ -151,9 +173,9 @@ class VisionService:
             )
         except TimeoutError:
             # 整批超时不等于先完成的图也该丢：已冻结（prepared_source 落地）
-            # 的图照常进索引，闸门与成功路径同一套判定。
+            # 的图照常进索引，取消状态与成功路径使用同一判定。
             cached_images = [image for image in images if image.prepared_source]
-            if cached_images and not self._is_stopping() and self._gate.is_current(umo, generation):
+            if cached_images and not self._is_stopping() and not task.cancelling():
                 self._coordinator.capture_images(umo, active_at, cached_images)
             logger.warning("[%s] image capture timed out for umo=%s", PLUGIN_ID, umo)
         except Exception as exc:
@@ -163,6 +185,30 @@ class VisionService:
                 umo,
                 redact_exc_text(exc),
             )
+
+    async def _images_for(self, umo: str, *, before: float | None) -> list[ImageInfo]:
+        pending = {
+            task
+            for task, (session, active_at) in self._captures.items()
+            if session == umo and (before is None or active_at <= before)
+        }
+        if pending:
+            # 等本轮来源冻结；取消当前回复不会取消其他消费者共享的下载。
+            await asyncio.wait(pending, timeout=MAX_FREEZE_BUDGET_SEC)
+        return self._coordinator.images_for(
+            umo,
+            vision_age_sec=self._settings.vision_image_age_sec,
+            vision_skip_stickers=self._settings.vision_skip_stickers,
+            vision_max_images=self._settings.vision_max_images,
+            before=before,
+        )
+
+    async def get_image_urls(self, umo: str, *, before: float) -> list[str]:
+        parser = self.get_image_parser()
+        if parser is None:
+            return []
+        images = await self._images_for(umo, before=before)
+        return await parser.resolve_batch(images)
 
     async def build_context(
         self,
@@ -177,13 +223,7 @@ class VisionService:
         parser = self.get_image_parser(provider_id)
         if parser is None:
             return ""
-        images = self._coordinator.images_for(
-            umo,
-            vision_age_sec=self._settings.vision_image_age_sec,
-            vision_skip_stickers=self._settings.vision_skip_stickers,
-            vision_max_images=self._settings.vision_max_images,
-            before=before,
-        )
+        images = await self._images_for(umo, before=before)
         if not images:
             return ""
         descriptions = await parser.parse_batch(

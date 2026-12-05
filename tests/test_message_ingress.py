@@ -209,7 +209,9 @@ def test_mentions_of_other_people_reach_judge_context(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("skip_direct", [True, False])
-@pytest.mark.parametrize("streaming", ["finish", "flag", "off", "tool", "media", "direct"])
+@pytest.mark.parametrize(
+    "streaming", ["finish", "flag", "off", "tool", "media", "direct", "segments"]
+)
 def test_direct_reply_defers_followup_and_rechecks_with_answer(
     tmp_path, monkeypatch, skip_direct, streaming
 ) -> None:
@@ -242,6 +244,8 @@ def test_direct_reply_defers_followup_and_rechecks_with_answer(
             direct.set_result(direct.plain_result("上传插件 ZIP 即可安装。"))
             if streaming == "media":
                 await plugin.on_decorating_result(direct)
+                await plugin.on_message(make_event(message_str="页面已经打开", sender_id="alice"))
+                direct.get_result().chain = []
             await direct.send(direct.get_result())
             if streaming == "finish":
                 direct.get_result().set_result_content_type(
@@ -254,8 +258,18 @@ def test_direct_reply_defers_followup_and_rechecks_with_answer(
                     "_send_message_to_user_current_session_plain_texts", ["上传插件 ZIP 即可安装。"]
                 )
             else:
-                if streaming == "media":
-                    direct.get_result().chain = []
+                if streaming == "segments":
+                    direct.set_extra(
+                        "_send_message_to_user_current_session_plain_texts",
+                        ["打开插件页面。"],
+                    )
+                    await plugin.on_message(
+                        make_event(message_str="页面已经打开", sender_id="alice")
+                    )
+                    direct.set_extra(
+                        "_send_message_to_user_current_session_plain_texts",
+                        ["打开插件页面。", "选择安装。", "上传 ZIP。"],
+                    )
                 await plugin.on_after_message_sent(direct)
                 direct.clear_result()
 
@@ -275,8 +289,12 @@ def test_direct_reply_defers_followup_and_rechecks_with_answer(
             await ordinary
             assert (plugin._gate.current(UMO) != pending_generation) is skip_direct
             clock[0] = 1101.0
-            assert bool(plugin._decision.local_gate(state, force=False)) is skip_direct
-            assert state.last_active_at == 1001.0
+            assert bool(plugin._decision.local_gate(state, force=False)) is (
+                skip_direct or streaming in {"segments", "media"}
+            )
+            assert state.last_active_at == (
+                1100.0 if streaming in {"segments", "media"} else 1001.0
+            )
             assert state.last_proactive_at == 0 and state.daily_count == 0
             clock[0] = 1145.0
             assert plugin._decision.local_gate(state, force=False) == ""
@@ -285,6 +303,16 @@ def test_direct_reply_defers_followup_and_rechecks_with_answer(
             assert ("上传插件 ZIP 即可安装。" in prompt) is skip_direct
             replies = [record.text for record in state.recent if record.role == "assistant"]
             assert replies.count("上传插件 ZIP 即可安装。") == int(skip_direct)
+            if streaming == "segments" and skip_direct:
+                assert replies == [
+                    "上传插件 ZIP 即可安装。",
+                    "打开插件页面。",
+                    "选择安装。",
+                    "上传 ZIP。",
+                ]
+                texts = [record.text for record in state.recent]
+                assert texts.index("打开插件页面。") < texts.index("页面已经打开")
+                assert texts.index("页面已经打开") < texts.index("选择安装。")
         finally:
             finish.set()
             await ordinary

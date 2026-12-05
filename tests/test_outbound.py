@@ -118,26 +118,6 @@ def test_tool_direct_failures_are_bounded_after_refund() -> None:
     assert ledger.direct_send_count == 0
 
 
-def test_tool_direct_exception_is_unknown_and_still_consumes_budget() -> None:
-    outbound = _load_gateway()
-    ledger = _models().AttemptLedger()
-
-    async def sender(_message):
-        raise RuntimeError("adapter disconnected")
-
-    gateway = outbound.OutboundGateway(sender, max_direct_sends=1, ledger=ledger)
-    first = asyncio.run(
-        gateway.send(SimpleNamespace(type="tool_direct_result"), kind="tool_direct")
-    )
-    second = asyncio.run(
-        gateway.send(SimpleNamespace(type="tool_direct_result"), kind="tool_direct")
-    )
-
-    assert first.outcome.status.value == "unknown"
-    assert second.outcome.status.value == "suppressed"
-    assert ledger.direct_send_count == 1
-
-
 def test_none_result_is_delivered() -> None:
     """宿主 sender 正常返回 None 时归为已送达。"""
     outbound = _load_gateway()
@@ -197,8 +177,10 @@ def test_tool_direct_unknown_is_retained_in_the_attempt_ledger() -> None:
     ledger = models.AttemptLedger()
     gateway = outbound.OutboundGateway(sender, max_direct_sends=1, ledger=ledger)
     result = asyncio.run(gateway.send(Message(), kind="tool_direct"))
+    second = asyncio.run(gateway.send(Message(), kind="tool_direct"))
 
     assert result.outcome.status is models.SendStatus.UNKNOWN
+    assert second.outcome.status is models.SendStatus.SUPPRESSED
     assert ledger.direct_send_count == 1
     assert ledger.direct_texts == ("tool result",)
     assert ledger.attempts[0].state is models.AttemptState.UNKNOWN

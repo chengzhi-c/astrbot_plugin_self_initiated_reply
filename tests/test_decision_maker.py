@@ -52,6 +52,7 @@ def _make_decision(
     settings = models.Settings.from_config(config or {})
     clock_value = [float(clock[0]) if clock else 1000.0]
     calls = {"model": 0, "provider": 0, "history": 0, "image": 0, "image_args": None}
+    quarantined = quarantine if quarantine is not None else []
 
     async def resolve_provider(umo):
         calls["provider"] += 1
@@ -111,9 +112,7 @@ def _make_decision(
         ),
         read_history=read_history,
         build_image_context=build_image_context,
-        quarantine_task=(lambda task, reason: quarantine.append((task, reason)))
-        if quarantine is not None
-        else None,
+        quarantine_task=lambda task, reason: quarantined.append((task, reason)),
     )
     return decision_mod, models, maker, clock_value, calls
 
@@ -895,6 +894,21 @@ async def test_prompt_custom_template_substitutes_variables(tmp_path: Path) -> N
     state = _state(models, active_at=900.0, recent=[("user", "阿c回一下", 990.0)])
     prompt = await maker.build_decision_prompt("s1", state, "message_delay")
     assert prompt.startswith("会话:s1 触发:message_delay 消息:阿c回一下")
+
+
+@pytest.mark.parametrize("followup", [False, True])
+async def test_prompt_latest_message_follows_the_actual_speaker(tmp_path: Path, followup) -> None:
+    _, models, maker, _, _ = _make_decision(
+        tmp_path, {"decision_prompt_template": "末条:{latest_message}\n记录:\n{recent_messages}"}
+    )
+    recent = [("user", "这咋办", 900.0), ("assistant", "先启动 Steam", 910.0)]
+    if followup:
+        recent.append(("user", "已经启动，还是报错", 920.0))
+    prompt = await maker.build_decision_prompt("s1", _state(models, recent=recent), "message_delay")
+    assert prompt.splitlines()[0] == (
+        "末条:已经启动，还是报错" if followup else "末条:Bot: 先启动 Steam"
+    )
+    assert prompt.index("这咋办") < prompt.rindex("先启动 Steam")
 
 
 async def test_prompt_json_contract_ignores_message_content(tmp_path: Path) -> None:

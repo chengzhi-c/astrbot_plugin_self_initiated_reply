@@ -11,7 +11,6 @@ import base64
 import importlib
 import inspect
 import sqlite3
-import types
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -190,19 +189,19 @@ async def test_get_local_image_path_empty_message_id(bridge_mod) -> None:
 
 async def test_get_local_image_path_no_record(bridge_mod) -> None:
     bridge = bridge_mod.MessageRecorderBridge(_context_with(_api_with(record=None)))
-    assert await bridge.get_local_image_path("m1") is None
+    assert await bridge.get_local_image_path("m1", "u1") is None
 
 
 async def test_get_local_image_path_record_without_images(bridge_mod) -> None:
     record = _record_with({"type": "text", "content": "hi"})
     bridge = bridge_mod.MessageRecorderBridge(_context_with(_api_with(record=record)))
-    assert await bridge.get_local_image_path("m1") is None
+    assert await bridge.get_local_image_path("m1", "u1") is None
 
 
 async def test_get_local_image_path_no_local_path(bridge_mod) -> None:
     record = _record_with({"type": "image", "url": "u1", "local_path": ""})
     bridge = bridge_mod.MessageRecorderBridge(_context_with(_api_with(record=record)))
-    assert await bridge.get_local_image_path("m1") is None
+    assert await bridge.get_local_image_path("m1", "u1") is None
 
 
 async def test_get_local_image_path_url_match(bridge_mod, tmp_path) -> None:
@@ -223,14 +222,19 @@ async def test_get_local_image_path_url_match(bridge_mod, tmp_path) -> None:
     assert result == target
 
 
-async def test_recorded_image_lookup_keeps_platform_with_duplicate_message_id(
-    bridge_mod, tmp_path
+@pytest.mark.parametrize("same_session", [True, False])
+async def test_recorded_image_lookup_matches_platform_and_source(
+    bridge_mod, tmp_path, monkeypatch, same_session
 ) -> None:
     image = importlib.import_module(f"{PACKAGE_NAME}.image")
     support = importlib.import_module(f"{PACKAGE_NAME}.image._support")
     media = tmp_path / "plugin_data" / bridge_mod.RECORDER_PLUGIN_NAME / "media"
     media.mkdir(parents=True)
     target_payload = PNG_BYTES + b"telegram"
+    incoming_url = "https://telegram.test/image.png"
+    if not same_session:
+        incoming_url = "https://telegram.test/another-chat.png"
+        target_payload = PNG_BYTES + b"another-chat"
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.execute(
             "CREATE TABLE messages (platform, message_id, timestamp, url, local_path, "
@@ -265,9 +269,7 @@ async def test_recorded_image_lookup_keeps_platform_with_duplicate_message_id(
         event = SimpleNamespace(
             message_id="42",
             get_platform_name=lambda: "telegram",
-            get_messages=lambda: [
-                SimpleNamespace(type="image", url="https://telegram.test/image.png")
-            ],
+            get_messages=lambda: [SimpleNamespace(type="image", url=incoming_url)],
         )
         extracted = image.ImageExtractor.extract_images(event)
         parser = image.ImageParser(
@@ -275,67 +277,34 @@ async def test_recorded_image_lookup_keeps_platform_with_duplicate_message_id(
             recorder_bridge=bridge_mod.MessageRecorderBridge(_context_with(RecorderApi())),
             data_root=tmp_path,
         )
+        downloads = []
+
+        async def fetch(url):
+            downloads.append(url)
+            return support.to_data_url("image/png", target_payload)
+
+        monkeypatch.setattr(parser, "_fetch_image_data_url", fetch)
 
         result = await parser._resolve_image_url(extracted[0])
 
     assert result == support.to_data_url("image/png", target_payload)
+    assert downloads == ([] if same_session else [incoming_url])
 
 
-async def test_get_local_image_path_first_image_fallback(bridge_mod, tmp_path) -> None:
-    """单图无匹配 URL 时可安全取唯一 image 组件。"""
-
+@pytest.mark.parametrize("urls", [("a",), ("a", "b")])
+@pytest.mark.parametrize("image_url", ["", "unmatched"])
+async def test_get_local_image_path_requires_source_match(
+    bridge_mod, tmp_path, urls, image_url
+) -> None:
     target = tmp_path / "first.png"
     target.write_bytes(PNG_BYTES)
-
-    def resolver(value):
-        return str(target)
-
-    record = _record_with({"type": "image", "url": "a", "local_path": str(target)})
-    bridge = bridge_mod.MessageRecorderBridge(
-        _context_with(_api_with(record=record, resolver=resolver))
-    )
-    result = await bridge.get_local_image_path("m1")
-    assert result == target
-
-
-async def test_get_local_image_path_without_url_rejects_multi_image(bridge_mod, tmp_path) -> None:
-    """多图记录完全没有 URL 时（空串走 ``if image_url`` 的假值侧）也不得盲取首图。"""
-
-    target = tmp_path / "first.png"
-    target.write_bytes(PNG_BYTES)
-
     record = _record_with(
-        {"type": "image", "url": "a", "local_path": str(target)},
-        {"type": "image", "url": "b", "local_path": str(target)},
+        *({"type": "image", "url": url, "local_path": str(target)} for url in urls)
     )
     bridge = bridge_mod.MessageRecorderBridge(
-        _context_with(_api_with(record=record, resolver=lambda _value: str(target)))
+        _context_with(_api_with(record=record, resolver=lambda _value: target))
     )
-    assert await bridge.get_local_image_path("m1") is None
-
-
-async def test_get_local_image_path_url_mismatch_multi_image_rejected(bridge_mod, tmp_path) -> None:
-    """多图记录中 URL 未匹配时拒绝盲取首图。
-
-    多图消息的第二张图走这里时，首图组件是**另一张图**的本地路径，
-    盲 fallback 会让 Vision 描述错图。单图消息（见 first_image_fallback）
-    不受影响：唯一组件必为目标图，宽容取用是安全的。
-    """
-
-    target = tmp_path / "first.png"
-    target.write_bytes(PNG_BYTES)
-
-    def resolver(value):
-        return str(target)
-
-    record = _record_with(
-        {"type": "image", "url": "a", "local_path": str(target)},
-        {"type": "image", "url": "b", "local_path": str(target)},
-    )
-    bridge = bridge_mod.MessageRecorderBridge(
-        _context_with(_api_with(record=record, resolver=resolver))
-    )
-    assert await bridge.get_local_image_path("m1", "unmatched") is None
+    assert await bridge.get_local_image_path("m1", image_url) is None
 
 
 async def test_get_local_image_path_resolution_failure(bridge_mod) -> None:
@@ -343,16 +312,16 @@ async def test_get_local_image_path_resolution_failure(bridge_mod) -> None:
     bridge = bridge_mod.MessageRecorderBridge(
         _context_with(_api_with(record=record, resolver=lambda value: None))
     )
-    assert await bridge.get_local_image_path("m1") is None
+    assert await bridge.get_local_image_path("m1", "u1") is None
 
 
 async def test_get_local_image_path_exception(bridge_mod) -> None:
-    async def boom(message_id):
+    async def boom(message_id, platform=None):
         raise OSError("db down")
 
-    api = type("FakeRecorderApi", (), {"get_by_platform_message_id": boom})()
+    api = SimpleNamespace(get_by_platform_message_id=boom)
     bridge = bridge_mod.MessageRecorderBridge(_context_with(api))
-    assert await bridge.get_local_image_path("m1") is None
+    assert await bridge.get_local_image_path("m1", "u1") is None
 
 
 # ============================================================================
@@ -469,44 +438,6 @@ def test_image_to_data_url_os_error(bridge_mod, tmp_path, monkeypatch) -> None:
     assert bridge_mod.MessageRecorderBridge.image_to_data_url(target) is None
 
 
-# ============================================================================
-# maybe_await（统一到 utils.maybe_await，不留 recorder_bridge 私有副本）
-# ============================================================================
-
-
-async def test_maybe_await_both_forms(bridge_mod) -> None:
-    """async 与 sync 两种形式都能处理（unified 语义，非 hasattr 判定）。"""
-    utils_mod = importlib.import_module(f"{PACKAGE_NAME}.utils")
-
-    async def async_fn():
-        return 1
-
-    def sync_fn():
-        return 2
-
-    assert await utils_mod.maybe_await(async_fn()) == 1
-    assert await utils_mod.maybe_await(sync_fn()) == 2
-
-
-async def test_maybe_await_handles_generator_based_coroutines(bridge_mod) -> None:
-    """generator-based coroutine（@types.coroutine）必须被 await。
-
-    用 hasattr(value, "__await__") 判定会漏掉 CO_ITERABLE_COROUTINE 生成器
-    （inspect.isawaitable=True 但无 __await__ 属性），直接返回生成器对象。
-    utils.maybe_await 对此场景必须正确。
-    """
-    utils_mod = importlib.import_module(f"{PACKAGE_NAME}.utils")
-
-    @types.coroutine
-    def gen_coro():
-        return 42
-        yield  # pragma: no cover - 使函数成为生成器
-
-    assert inspect.isawaitable(gen_coro())
-    assert not hasattr(gen_coro(), "__await__")
-    assert await utils_mod.maybe_await(gen_coro()) == 42
-
-
 def test_image_parser_recorder_bridge_is_scoped_to_plugin_context(bridge_mod, tmp_path) -> None:
     vision_runtime = importlib.import_module(f"{PACKAGE_NAME}.image.vision_runtime")
 
@@ -518,9 +449,9 @@ def test_image_parser_recorder_bridge_is_scoped_to_plugin_context(bridge_mod, tm
             source_cache_dir=tmp_path / cache_name,
             data_root=tmp_path,
             coordinator=object(),
-            gate=object(),
             is_stopping=lambda: False,
             track_background_task=lambda task: task.close(),
+            quarantine_task=lambda _task, _reason: None,
         )
 
     first_context = object()

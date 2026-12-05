@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("probe", ["agent", "direct-reply"])
+@pytest.mark.parametrize("probe", ["agent", "direct-reply", "vision"])
 def test_real_host_runtime(tmp_path: Path, probe: str) -> None:
     try:
         version = importlib.metadata.version("astrbot")
@@ -275,11 +275,10 @@ def _run_direct_reply_probe() -> None:
                     event.unified_msg_origin, state, "message_delay"
                 )
                 assert "我使用的是 Docker。" in prompt
-                expected_replies = [] if mode in {"failed", "interim_failed"} else expected
                 recorded_replies = [r.text for r in state.recent if r.role == "assistant"]
-                assert recorded_replies == expected_replies, (mode, recorded_replies)
+                assert recorded_replies == expected, (mode, recorded_replies)
                 for text in ("上传插件 ZIP 即可安装。", "在管理页面启用插件。"):
-                    assert (text in prompt) is (text in expected_replies)
+                    assert (text in prompt) is (text in expected)
                 assert state.last_proactive_at == 0 and state.daily_count == 0
             finally:
                 release.set()
@@ -569,10 +568,11 @@ def _run_host_probe() -> None:
             call_hook=call_event_hook,
             grace_stop_sec=lambda: 0.5,
             background_tasks=background,
-            discard_background=background.discard,
             build_image_context=empty,
+            get_image_urls=None,
             last_events={},
             is_stopping=lambda: False,
+            quarantine_task=lambda _task, _reason: None,
         )
         if timeout:
             runner.settings.generation_timeout_sec = 1
@@ -772,8 +772,191 @@ def _run_host_probe() -> None:
     print("real host runtime OK")
 
 
+def _run_vision_probe() -> None:
+    import base64
+    from unittest.mock import AsyncMock, patch
+
+    from PIL import Image
+
+    package = types.ModuleType("selfreply_vision_integration")
+    package.__path__ = [str(ROOT)]
+    sys.modules[package.__name__] = package
+
+    from astrbot.api.star import Context
+    from astrbot.core import db_helper
+    from astrbot.core.conversation_mgr import ConversationManager
+    from astrbot.core.message.components import Image as MessageImage
+    from astrbot.core.message.components import Plain
+    from astrbot.core.persona_mgr import PersonaManager
+    from astrbot.core.pipeline.context import call_event_hook
+    from astrbot.core.pipeline.preprocess_stage.stage import PreProcessStage
+    from astrbot.core.platform.astr_message_event import AstrMessageEvent
+    from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
+    from astrbot.core.platform.message_type import MessageType
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+    from astrbot.core.provider.entities import LLMResponse
+    from astrbot.core.provider.provider import Provider
+    from selfreply_vision_integration.generation import GenerationRunner
+    from selfreply_vision_integration.image import ImageExtractor, ImageParser
+    from selfreply_vision_integration.models import MessageRecord, SessionState, Settings
+    from selfreply_vision_integration.runtime_adapter import AstrBotRuntimeAdapter
+
+    class VisionProvider(Provider):
+        def __init__(self):
+            super().__init__(
+                {
+                    "id": "vision-probe",
+                    "type": "probe",
+                    "max_context_tokens": 100000,
+                    "modalities": ["image"],
+                },
+                {},
+            )
+            self.set_model("vision-probe")
+            self.calls = []
+
+        def get_current_key(self):
+            return ""
+
+        def set_key(self, key):
+            pass
+
+        async def get_models(self):
+            return ["vision-probe"]
+
+        async def text_chat(self, **kwargs):
+            self.calls.append(kwargs)
+            return LLMResponse(role="assistant", completion_text="看见红色图片")
+
+    class VisionContext(Context):
+        def __init__(self):
+            self.conversation_manager = ConversationManager(db_helper)
+            self.persona_manager = PersonaManager(
+                db_helper, types.SimpleNamespace(default_conf={}, get_conf=self.get_config)
+            )
+            self.kb_manager = None
+            self.subagent_orchestrator = None
+
+        def get_config(self, umo=None):
+            return {}
+
+        def get_provider_by_id(self, provider_id):
+            return provider
+
+        def get_using_provider(self, **kwargs):
+            return provider
+
+        async def get_using_provider_async(self, **kwargs):
+            return provider
+
+        def get_llm_tool_manager(self):
+            from astrbot.core.provider.register import llm_tools
+
+            return llm_tools
+
+    provider = VisionProvider()
+    source = Path.cwd() / "cached-photo.png"
+    Image.new("RGB", (8, 8), "red").save(source)
+    payload = source.read_bytes()
+    photo_url = "https://cdn.example.test/photo.png"
+    message = AstrBotMessage()
+    message.type = MessageType.GROUP_MESSAGE
+    message.self_id = "bot"
+    message.message_id = "vision-message"
+    message.sender = MessageMember("user", "User")
+    message.message = [Plain("看看这张照片"), MessageImage(file="photo.png", url=photo_url)]
+    message.message_str = "看看这张照片"
+    message.raw_message = {
+        "message": [
+            {"type": "image", "data": {"file": "photo.png", "url": photo_url, "subType": 0}}
+        ]
+    }
+    message.group_id = "vision-group"
+    event = AstrMessageEvent(
+        message.message_str,
+        message,
+        PlatformMetadata("aiocqhttp", "probe", "aiocqhttp"),
+        "vision-group",
+    )
+
+    async def run():
+        await db_helper.initialize()
+        preprocess = PreProcessStage()
+        await preprocess.initialize(
+            types.SimpleNamespace(
+                astrbot_config={},
+                plugin_manager=types.SimpleNamespace(context=VisionContext()),
+            )
+        )
+        with patch.object(
+            MessageImage, "convert_to_file_path", AsyncMock(return_value=str(source))
+        ):
+            await preprocess.process(event)
+        images = ImageExtractor.extract_images(event, skip_stickers=True)
+        assert len(images) == 1, "host preprocessing lost the ordinary image"
+        parser = ImageParser(object(), source_cache_dir=source.parent)
+
+        async def download(url):
+            assert url == photo_url
+            return "data:image/png;base64," + base64.b64encode(payload).decode()
+
+        with patch.object(parser, "_download_image_data_url", download):
+            assert await parser.prepare_batch(images) == [True]
+
+        async def image_urls(_umo, *, before):
+            sources = await parser.resolve_batch(images)
+            for image in images:
+                Path(image.prepared_source).unlink()
+            source.unlink()
+            return sources
+
+        async def caption(*_args, **_kwargs):
+            raise AssertionError("native main vision must not request a caption")
+
+        runtime = AstrBotRuntimeAdapter.from_host()
+        background = set()
+        runner = GenerationRunner(
+            settings=Settings.from_config(
+                {"vision_main_enabled": True, "proactive_provider_id": "vision-probe"}
+            ),
+            context=VisionContext(),
+            runtime=lambda: runtime,
+            gate=types.SimpleNamespace(is_current=lambda *_: True),
+            local_gate=lambda *_a, **_k: "",
+            call_hook=call_event_hook,
+            grace_stop_sec=lambda: 0.5,
+            background_tasks=background,
+            build_image_context=caption,
+            get_image_urls=image_urls,
+            last_events={},
+            quarantine_task=lambda _task, _reason: None,
+            is_stopping=lambda: False,
+        )
+        state = SessionState()
+        state.recent.append(MessageRecord("user", "User", message.message_str, 1))
+        reply, _ = await runner.generate(event.unified_msg_origin, state, target_event=event)
+        assert reply == "看见红色图片", (reply, len(provider.calls))
+        assert len(provider.calls) == 1
+        request = provider.calls[0]
+        serialized = json.dumps(request, default=str, ensure_ascii=False)
+        assert message.message_str in serialized
+        assert base64.b64encode(payload).decode() in serialized
+        assert not source.exists()
+
+    async def managed():
+        try:
+            await run()
+        finally:
+            await db_helper.engine.dispose()
+
+    asyncio.run(managed())
+    print("real host runtime OK: main agent received cached image in a single call")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "direct-reply":
         _run_direct_reply_probe()
+    elif sys.argv[1] == "vision":
+        _run_vision_probe()
     else:
         _run_host_probe()

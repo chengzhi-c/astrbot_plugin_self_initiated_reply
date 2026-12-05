@@ -26,6 +26,7 @@ from .models import (
     SessionState,
     Settings,
     duration,
+    history_display_name,
     now_ts,
     sanitize_prompt_variable,
 )
@@ -33,7 +34,6 @@ from .utils import (
     build_history_text,
     cap_context_text,
     converge_cancelled_task,
-    latest_user_text,
     parse_decision_json,
     redact_exc_text,
     response_text,
@@ -76,13 +76,11 @@ class DecisionMaker:
         llm_generate: Callable[[str, str], Awaitable[Any]],
         read_history: ReadHistoryCallback,
         build_image_context: ImageContextCallback,
-        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
+        quarantine_task: Callable[[asyncio.Task[Any], str], None],
     ) -> None:
         self.settings = settings
         self._clock = clock
         self._minutes_now = minutes_now
-        # 超时后仍未收敛的 provider 任务交给生命周期的隔离登记（可选注入：
-        # 测试与不关心生命周期的调用方可不传，此时退化为记 WARNING）。
         self._quarantine_task = quarantine_task
         self._resolve_provider = resolve_provider
         self._llm_generate = llm_generate
@@ -340,7 +338,10 @@ class DecisionMaker:
         # 2×vision_timeout_sec）。在它们之后读 state.recent 时，期间到达的新消息会
         # 让「最后一条消息」与「最近消息列表」指向不同时刻，提示词自相矛盾。
         active_at = state.last_active_at
-        latest = latest_user_text(list(state.recent))
+        last_record = next((item for item in reversed(state.recent) if item.text.strip()), None)
+        latest = last_record.text.strip() if last_record else ""
+        if last_record and last_record.role == "assistant":
+            latest = f"{history_display_name(last_record.role)}: {latest}"
         # 年龄钳到非负：as_timestamp 允许 persisted 时间戳超前 now +
         # MAX_CLOCK_SKEW_SEC，手工编辑过的 state.json 会算出负年龄，提示词里出现
         # "-300" 只会让判断模型困惑（local_gate 已对同一输入类做 max(0, …)）。

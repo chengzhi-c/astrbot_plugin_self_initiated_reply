@@ -91,9 +91,9 @@ async def test_duplicate_final_text_after_tool_direct_send_is_suppressed(tmp_pat
             return "同一句话", ledger
 
     class RecordingDelivery:
-        async def deliver_reply(self, _umo, _state, reply, direct_send_count, **_kwargs):
+        async def deliver_reply(self, _umo, _state, reply, *, ledger, **_kwargs):
             seen["reply"] = reply
-            seen["count"] = direct_send_count
+            seen["count"] = ledger.direct_send_count
             return "已发送"
 
     pipeline, _models = _wire_pipeline(
@@ -248,7 +248,7 @@ async def test_reply_targets_the_message_the_generation_read(tmp_path) -> None:
             return "hi", kwargs["ledger"]
 
     class CapturingDelivery:
-        async def deliver_reply(self, _umo, _state, reply, direct_send_count, **kwargs):
+        async def deliver_reply(self, _umo, _state, reply, **kwargs):
             seen["delivery_target"] = kwargs.get("target_event")
             return "已发送"
 
@@ -351,6 +351,7 @@ def _real_decide_decision(package: str, *, should_reply: bool):
         ),
         read_history=AsyncMock(return_value=[]),
         build_image_context=AsyncMock(return_value=""),
+        quarantine_task=lambda _task, _reason: None,
     )
 
 

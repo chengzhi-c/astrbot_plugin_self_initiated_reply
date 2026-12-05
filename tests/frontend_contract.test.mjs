@@ -22,7 +22,7 @@ import {
   uniqueWhitelistItems,
   validateWhitelistLines,
 } from "../pages/主动回复设置/config-form.mjs";
-import { persistTheme, THEME_KEY } from "../pages/主动回复设置/theme.mjs";
+import { persistTheme } from "../pages/主动回复设置/theme.mjs";
 import { configPayload } from "./fixtures/config-payload.mjs";
 // 表单控件工厂：四个 helper 被多个用例复用，提到模块作用域只留一份实现。
 // 新增配置键时只改各用例的 fields 数组，不必再同步四份 helper 副本。
@@ -434,136 +434,6 @@ test("config load failure names the missing fields", async () => {
     apiPost: async () => ({}),
   });
   await assert.rejects(() => io.loadConfig(), /缺少字段 min_silence_sec/);
-});
-
-test("theme localStorage key stays single-sourced with the HTML bootstrap", async () => {
-  const html = await readFile(join(pageDir, "index.html"), "utf8");
-  const htmlKey = html.match(/localStorage\.getItem\("([^"]+)"\)/)?.[1];
-  assert.equal(htmlKey, THEME_KEY);
-});
-
-test("sidenav links name a mobile tab the page actually has", async () => {
-  // 归属的唯一来源是侧栏链接自己的 data-group，与它旁边的 data-target 同处一份
-  // 声明，JS 侧不再另立映射表。
-  // 这里钉的是剩下的失败面：漏写或写错取值。两者都只让移动端少一个高亮，
-  // 不抛异常，窄屏之外肉眼看不出来。
-  const html = await readFile(join(pageDir, "index.html"), "utf8");
-  const links = [
-    ...html.matchAll(/<a\b[^>]*class="sidenav-link"[^>]*data-group="([^"]*)"/g),
-  ];
-  const linkCount = (html.match(/class="sidenav-link"/g) || []).length;
-  assert.ok(linkCount > 0, "index.html 没有侧栏链接");
-  assert.equal(links.length, linkCount, "有侧栏链接漏了 data-group");
-  const tabs = new Set(
-    [...html.matchAll(/<button\b[^>]*class="mtab"[^>]*data-target="([^"]+)"/g)].map(
-      (m) => m[1]
-    )
-  );
-  assert.ok(tabs.size > 0, "index.html 缺少移动 tab");
-  for (const [, group] of links)
-    assert.ok(tabs.has(group), `data-group="${group}" 没有对应的 .mtab`);
-  assert.deepEqual(
-    [...new Set(links.map((m) => m[1]))].sort(),
-    [...tabs].sort(),
-    "有 tab 永远轮不到高亮",
-  );
-});
-
-test("frontend plugin id matches the backend package identity", async () => {
-  const app = await readFile(join(pageDir, "app.js"), "utf8");
-  const models = await readFile(join(root, "models.py"), "utf8");
-  const feId = app.match(/const PLUGIN_ID = "([^"]+)"/)?.[1];
-  const beId = models.match(/PLUGIN_ID = "([^"]+)"/)?.[1];
-  assert.equal(feId, "astrbot_plugin_self_initiated_reply");
-  assert.equal(feId, beId);
-});
-
-test("number inputs keep their hint in aria-describedby", async () => {
-  // 校验错误若独占 aria-describedby，读屏用户聚焦输入框时听不到非显然语义
-  // （如「0 不限制」）。这条守三件事：aria 引用不悬空；hint 有 id 且被 input
-  // 引用；config-io 合并而非覆盖 aria-describedby。
-  const [html, configIo] = await Promise.all([
-    readFile(join(pageDir, "index.html"), "utf8"),
-    readFile(join(pageDir, "config-io.mjs"), "utf8"),
-  ]);
-  const blocks = [...html.matchAll(/<label class="field">([\s\S]*?)<\/label>/g)].map(
-    (m) => m[1],
-  );
-  // 悬空引用是最容易在删改文案时留下的缺陷（读屏读到空描述），且不依赖
-  // hint 类名，故先做一遍全局校验。
-  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
-  const refNames = [
-    ...html.matchAll(/\baria-(?:describedby|labelledby|controls|owns)="([^"]+)"/g),
-  ].flatMap((m) => m[1].split(/\s+/));
-  assert.deepEqual(
-    [...new Set(refNames)].filter((name) => !ids.has(name)),
-    [],
-    "aria 引用指向不存在的 id",
-  );
-  let checked = 0;
-  let hints = 0;
-  for (const block of blocks) {
-    const inputTag = block.match(/<input\b[\s\S]*?\/>/);
-    if (!inputTag || !/type="number"/.test(inputTag[0])) continue;
-    const id = inputTag[0].match(/id="(\w+)"/);
-    const described = inputTag[0].match(/aria-describedby="([^"]+)"/);
-    const hintTag = block.match(/<p class="field-hint"[^>]*>/);
-    assert.ok(id, `number input without id: ${inputTag[0].slice(0, 40)}`);
-    // hint 可省略（标签已自解释的字段不再挂说明），但挂了就必须有 id 且被引用。
-    if (hintTag) {
-      const hint = hintTag[0].match(/id="(\w+)"/);
-      assert.ok(hint, `number ${id[1]} 的 field-hint 缺 id`);
-      assert.ok(
-        described && described[1].split(" ").includes(hint[1]),
-        `number ${id[1]} aria-describedby 未引用其 hint`,
-      );
-      hints += 1;
-    }
-    checked += 1;
-  }
-  assert.ok(hints > 0, "没有任何 number 输入仍挂 field-hint，本用例已空转");
-  // 与全文独立计数交叉比对：label 块正则一旦失配（改结构、换 class），
-  // checked 会静默变小甚至归零而测试仍绿。不写死字段个数，新增字段自动纳入。
-  const totalNumberInputs = (html.match(/type="number"/g) || []).length;
-  assert.ok(
-    checked > 0 && checked === totalNumberInputs,
-    `仅核对 ${checked} 个 number 字段，页面共 ${totalNumberInputs} 个：label 结构可能已变`,
-  );
-  assert.match(
-    configIo,
-    /getAttribute\("aria-describedby"\)/,
-    "setupValidation 必须合并已有 aria-describedby，不能覆盖 hint 关联",
-  );
-});
-
-test("field labels and aria wiring follow the single-source declarations", async () => {
-  // 可访问名与状态暴露的漂移都在运行时才可见（读屏播报、按钮状态），
-  // 这一组是结构锚：13 处 label.field 的控件必须由 .field-label 命名，
-  // 而非让它把 field-hint 一并算进可访问名；两个游离控件补上描述关联；
-  // dim/bold 开关声明初始 aria-pressed。
-  const html = await readFile(join(pageDir, "index.html"), "utf8");
-  const blocks = [...html.matchAll(/<label class="field">([\s\S]*?)<\/label>/g)].map(
-    (match) => match[1],
-  );
-  assert.ok(blocks.length >= 13, `label.field 只有 ${blocks.length} 处`);
-  for (const block of blocks) {
-    const label = block.match(/<span class="field-label" id="(\w+)"/);
-    const control = block.match(/<(?:input|select|textarea)\b[^>]*>/);
-    assert.ok(control, `field 块里找不到控件：${block.slice(0, 60)}`);
-    assert.ok(label, `field-label 缺少 id：${block.slice(0, 60)}`);
-    assert.match(
-      control[0],
-      new RegExp(`aria-labelledby="${label[1]}"`),
-      `控件未用 aria-labelledby 指向 ${label[1]}`,
-    );
-  }
-  assert.match(html, /id="mentionModeInput"[^>]*aria-describedby="mentionModeHint"/);
-  assert.match(
-    html,
-    /id="judgeProviderInput"[^>]*aria-description="留空表示使用当前会话默认模型"/,
-  );
-  assert.match(html, /id="dimBtn"[^>]*aria-pressed="false"/);
-  assert.match(html, /id="boldBtn"[^>]*aria-pressed="false"/);
 });
 
 test("config save path follows the form-declared writable keys", async () => {

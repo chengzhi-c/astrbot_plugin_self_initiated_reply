@@ -50,7 +50,7 @@ class MessageRecorderBridge:
         self, message_id: str, image_url: str = "", *, platform_name: str = ""
     ) -> Path | None:
         """Find a recorded local image matching a platform message."""
-        if not message_id or not await self._ensure_api():
+        if not message_id or not image_url or not await self._ensure_api():
             return None
         try:
             record = await maybe_await(
@@ -59,30 +59,19 @@ class MessageRecorderBridge:
             if not record:
                 return None
             chain = record.get_message_chain_list()
-            image_components = [
-                item
-                for item in (chain or [])
-                if isinstance(item, dict) and str(item.get("type") or "").lower() == "image"
-            ]
-            if not image_components:
+            # 消息 ID 可能只在会话内唯一；记录器查到的单图也必须匹配当前来源。
+            selected = next(
+                (
+                    item
+                    for item in (chain or [])
+                    if isinstance(item, dict)
+                    and str(item.get("type") or "").lower() == "image"
+                    and str(item.get("url") or "") == image_url
+                ),
+                None,
+            )
+            if selected is None:
                 return None
-            selected = None
-            if image_url:
-                selected = next(
-                    (item for item in image_components if str(item.get("url") or "") == image_url),
-                    None,
-                )
-            # 多图记录里目标 URL 缺失或未命中时必须拒绝盲取首图。
-            if selected is None and len(image_components) > 1:
-                logger.debug(
-                    "[%s] recorder multi-image URL unavailable or unmatched; refusing to grab "
-                    "first image message_id=%s components=%d",
-                    PLUGIN_ID,
-                    message_id,
-                    len(image_components),
-                )
-                return None
-            selected = selected or image_components[0]
             local_path = str(selected.get("local_path") or "").strip()
             if not local_path:
                 return None
@@ -100,7 +89,7 @@ class MessageRecorderBridge:
                 return None
             path = await maybe_await(resolver(value))
             path = Path(path) if path else None
-            return path if path and path.exists() and path.is_file() else None
+            return path if path and path.is_file() else None
         except Exception as exc:
             logger.debug(
                 "[%s] recorder path resolution failed: %s",

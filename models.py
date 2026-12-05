@@ -21,12 +21,15 @@ from collections import deque
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from astrbot.api import logger
 
+if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
+
 PLUGIN_ID = "astrbot_plugin_self_initiated_reply"
-PLUGIN_VERSION = "1.5.9"
+PLUGIN_VERSION = "1.6.0"
 COMMAND_HANDLED_KEY = f"{PLUGIN_ID}:command_handled"
 DIRECT_REPLY_TEXT_KEY = f"{PLUGIN_ID}:direct_reply_text"
 STATE_VERSION = 4
@@ -554,6 +557,12 @@ class ImageContextCallback(Protocol):
     ) -> Awaitable[str]: ...
 
 
+class ImageSourcesCallback(Protocol):
+    """本轮主 Agent 可直接使用的已缓存图片。"""
+
+    def __call__(self, umo: str, *, before: float) -> Awaitable[list[str]]: ...
+
+
 class LocalGateCallback(Protocol):
     """发送前复查会话范围和状态，返回跳过原因或空串。"""
 
@@ -818,7 +827,9 @@ class SessionState:
     last_proactive_at: float = 0.0
     last_proactive_observed_at: float = 0.0
     last_proactive_text: str = ""
-    pending_direct_replies: dict[int, set[str]] = field(default_factory=dict, repr=False)
+    pending_direct_replies: dict[AstrMessageEvent, set[str]] = field(
+        default_factory=dict, repr=False
+    )
     last_direct_reply_at: float = 0.0
     daily_key: str = field(default_factory=today_key)
     daily_count: int = 0
@@ -972,7 +983,7 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
         # 不回宿主补历史」。提示词读取条数另由 DECISION_HISTORY_FLOOR 兜底，
         # 两者是不同维度，不要把下限抬到 FLOOR。
         0,
-        30,
+        50,
         step=1,
         legacy_keys=("min_context_messages", "proactive_threshold"),
         surfaces=_PANEL,

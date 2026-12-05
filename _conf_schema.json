@@ -55,7 +55,7 @@
     "default": 5,
     "slider": {
       "min": 0,
-      "max": 30,
+      "max": 50,
       "step": 1
     }
   },
@@ -324,13 +324,13 @@
   "vision_main_enabled": {
     "type": "bool",
     "description": "主模型启用图片识别",
-    "hint": "开启后，生成回复正文时会带上最近图片的文字描述。只在确定要接话后才触发，成本比判断阶段低。默认关闭。",
+    "hint": "开启后，生成回复时将最近图片直接交给主模型；指定独立识图模型时改用图片描述。只在确定要接话后触发。默认关闭。",
     "default": false
   },
   "vision_provider_id": {
     "type": "string",
     "description": "识图模型 Provider ID",
-    "hint": "留空使用当前会话模型；建议选择支持 Vision 的模型。识图直接调用该 Provider，不经过其他 LLM 钩子。",
+    "hint": "留空时原图随聊天上下文直接交给主动回复主模型；选择独立 Provider 时先生成图片描述，再交给主模型回复。",
     "default": "",
     "_special": "select_provider"
   },

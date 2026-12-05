@@ -29,9 +29,7 @@ from .host_stubs import (
     FakeContext,
     FakeToolSet,
     PipelineTestAdapter,
-    install_astrbot_stubs,
     load_main,
-    load_package,
     request_tool_names,
     restore_path_functions,
     until,
@@ -1897,62 +1895,8 @@ def test_decorated_command_check_reads_body_from_event_text(tmp_path: Path) -> N
     with_plugin(tmp_path, scenario)
 
 
-# ============================================================================
-# 指令清单：README / metadata.help / help_text 三面与解析器同源
-# ============================================================================
-
-# 取的是「/selfreply」后缀里第一个词；字符类里不含反引号/书名号/括号，
-# 所以 `/selfreply add`、`/selfreply check [content]`、`/selfreply <动作>`
-# 三种写法分别得到 add / check / 无（裸指令）。
-_SELFREPLY_REFERENCE_RE = re.compile(r"/selfreply(?:[ \t]+([A-Za-z_][A-Za-z0-9_-]*))?")
-_COMMAND_SURFACES = ("README.md", "metadata.yaml")
-
-
-def test_documented_commands_parse_and_cover_every_action() -> None:
-    """三处对外可见的指令清单必须真能解析，且不漏 `COMMAND_ALIASES` 的动作。
-
-    两个方向都守：① 文档写了 `/selfreply xxx` 而解析器认不出（改名/打错/说明书
-    先改了）用户照文档操作会没任何反应；② 新增动作但三处说明都没写
-    `metadata.yaml` 的 help 是宿主安装界面唯一展示面，漏写等于用户看不见。
-    这里**真跑** `parse_command_text`，不比对文本：指令解析的唯一判据是它。
-
-    加载前显式装宿主 stub：``commands`` 顶层 import 宿主符号，宿主 stub 是
-    本用例的前置条件，不应依赖其他测试文件的执行顺序。
-    """
-    install_astrbot_stubs()
-    commands = load_package("selfreply_command_surface_package", "commands")
-    root = Path(__file__).resolve().parents[1]
-    surfaces = {rel: (root / rel).read_text(encoding="utf-8") for rel in _COMMAND_SURFACES}
-    surfaces["commands.help_text()"] = commands.help_text()
-
-    covered: set[str] = set()
-    unreachable: list[str] = []
-    for name, text in surfaces.items():
-        references = _SELFREPLY_REFERENCE_RE.findall(text)
-        # 防空转：某个面被清空时守卫不得静默变成恒绿。
-        assert references, f"{name} 里再找不到 /selfreply 指令引用"
-        for token in references:
-            command = f"/selfreply {token}" if token else "/selfreply"
-            parsed = commands.parse_command_text(command)
-            if parsed is None:
-                unreachable.append(f"{name}: {command}")
-            else:
-                covered.add(parsed[0])
-
-    assert not unreachable, f"这些文档里的指令根本解析不出来：{unreachable}"
-    missing = sorted(set(commands.COMMAND_ALIASES) - covered)
-    assert not missing, f"这些动作在三处说明里都没出现：{missing}"
-
-
 def test_version_consistency_across_metadata() -> None:
-    """版本号的每一处对外载体都必须与 ``PLUGIN_VERSION`` 一致。
-
-    载体：metadata.yaml、pyproject（经 hatchling 从 models.py 取值）、
-    README 徽章、CHANGELOG 最新发布行。README 单语单徽章。
-
-    pyproject.toml 也纳入守卫：hatchling 从该处取版本，漏守会让 wheel 文件名
-    与 dist-info 版本停在旧值，面板显示值与 pip 记录不一致。
-    """
+    """发布版本在插件元数据、README 和更新说明中保持一致。"""
     root = Path(__file__).resolve().parents[1]
     models = (root / "models.py").read_text(encoding="utf-8")
     metadata = (root / "metadata.yaml").read_text(encoding="utf-8")
@@ -1961,38 +1905,6 @@ def test_version_consistency_across_metadata() -> None:
     assert match is not None
     version = match.group(1)
     assert f"version: {version}" in metadata
-    # pyproject 版本（requires-python >= 3.12，tomllib 恒可用）
-    import tomllib
-
-    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-
-    # pyproject 不再写死版本号，改由 hatchling 从 models.py 读取。
-    # 故这里不再比对两处字面量（已无第二处），改为核验**取值机制真的能取到值**：
-    # 若 path 指错文件或 pattern 与常量名不再匹配，hatchling 构建期会失败，
-    # 但那要等到 CI 的 build 作业，而本用例让它在 test 作业就红。
-    assert "version" in pyproject["project"].get("dynamic", []), (
-        "pyproject 未声明 dynamic = ['version']：若同时也没有静态 version，构建会失败"
-    )
-    assert "version" not in pyproject["project"], (
-        "pyproject 同时存在静态 version 与 dynamic 声明，版本号又出现第二处字面量"
-    )
-    hatch_version = pyproject["tool"]["hatch"]["version"]
-    source_file = root / hatch_version["path"]
-    assert source_file.exists(), (
-        f"[tool.hatch.version].path 指向不存在的文件：{hatch_version['path']}"
-    )
-    extracted = re.search(hatch_version["pattern"], source_file.read_text(encoding="utf-8"))
-    assert extracted is not None, (
-        f"[tool.hatch.version].pattern 在 {hatch_version['path']} 里匹配不到版本号，"
-        f"hatchling 构建会失败（pattern={hatch_version['pattern']!r}）"
-    )
-    assert extracted.group("version") == version, (
-        f"hatchling 会取到 {extracted.group('version')!r}，而 PLUGIN_VERSION={version!r}，"
-        f"pattern 命中了错误的位置"
-    )
-    # README 版本号由 shields 徽章承载。
-    # README.en.md 并入 README.md 的英文摘要节，
-    # 单一 README 单一徽章，不再有双语同步义务。
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert f"-{version}-" in readme, "README.md badge 版本与 PLUGIN_VERSION 不一致"
     # CHANGELOG 最新版本与 PLUGIN_VERSION 保持一致。

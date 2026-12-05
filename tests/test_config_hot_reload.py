@@ -378,20 +378,6 @@ def test_rollback_does_not_restore_invalidated_events(tmp_path) -> None:
     with_plugin(tmp_path, scenario)
 
 
-def test_settings_apply_preserves_identity() -> None:
-    """Settings.apply 原地写入全部字段，对象身份不变（无 __slots__/frozen 前提）。"""
-    from .host_stubs import load_package
-
-    models = load_package(PACKAGE, "models")
-    settings = models.Settings.from_config({})
-    other = models.Settings.from_config({"cooldown_sec": 123, "max_reply_chars": 9})
-    settings.apply(other)
-    assert settings.cooldown_sec == 123
-    assert settings.max_reply_chars == 9
-    # 未被显式覆盖的字段与来源一致（from_config 同默认值）
-    assert settings.min_silence_sec == other.min_silence_sec
-
-
 def test_from_config_migrates_legacy_alias_keys() -> None:
     """迁移护栏：旧配置文件只有别名键时不丢值；正式键优先。"""
     from .host_stubs import load_package

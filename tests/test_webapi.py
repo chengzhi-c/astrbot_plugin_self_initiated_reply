@@ -1156,6 +1156,200 @@ def test_apply_vision_change_clears_parser_cache(tmp_path, payload) -> None:
     with_plugin(tmp_path, scenario)
 
 
+@pytest.mark.parametrize("should_reply", [False, True])
+def test_whitelist_removal_discards_a_pending_decision(tmp_path, should_reply) -> None:
+    async def scenario(plugin, main):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def decide(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+            if should_reply:
+                return {"should_reply": True, "reason": "有新问题"}
+            return "判断不回复：没有新问题"
+
+        plugin._decision.decide = decide
+        event = make_event()
+        await plugin.on_message(event)
+        plugin._scheduler.schedule_delayed_check(
+            UMO,
+            delay_sec=0,
+            trigger="message_delay",
+            force=False,
+            generation=plugin._gate.current(UMO),
+        )
+        task = plugin._delay_tasks[UMO]
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            sys.modules["astrbot.api.web"].request.payload = {"whitelist_sessions": []}
+            result = await webapi_module(main)._api_post_config(plugin)
+            assert result["ok"], result
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 2)
+        assert UMO not in plugin._last_decisions
+        assert UMO not in plugin.sessions
+        assert event.sent_texts == []
+
+    with_plugin(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("change", ["unchanged_whitelist", "remove_session", "disable"])
+@pytest.mark.parametrize("invalidate_during_save", [False, True])
+@pytest.mark.parametrize("has_event", [False, True])
+def test_config_rollback_restores_only_its_own_image_removals(
+    tmp_path, change: str, invalidate_during_save: bool, has_event: bool
+) -> None:
+    async def scenario(plugin, main):
+        image = SimpleNamespace(prepared_source="data:image/png;base64,YQ==")
+        plugin._state_for(UMO)
+        plugin._coordinator.capture_images(UMO, 1.0, [image])
+        if has_event:
+            plugin._coordinator.record_event(UMO, object(), 1.0)
+        if change == "disable":
+            plugin._gate.mark_running(UMO)
+
+        owner = plugin._scheduler if change == "disable" else plugin
+        method = "stop_patrol" if change == "disable" else "_persist_config"
+        original = getattr(owner, method)
+        failed = False
+
+        async def fail_once():
+            nonlocal failed
+            if not failed:
+                failed = True
+                if invalidate_during_save:
+                    plugin._coordinator.invalidate(UMO)
+                raise OSError("controlled config failure")
+            return await original()
+
+        payloads = {
+            "unchanged_whitelist": {"whitelist_sessions": [UMO]},
+            "remove_session": {"whitelist_sessions": []},
+            "disable": {"enabled": False},
+        }
+        setattr(owner, method, fail_once)
+        try:
+            sys.modules["astrbot.api.web"].request.payload = payloads[change]
+            result = await webapi_module(main)._api_post_config(plugin)
+        finally:
+            setattr(owner, method, original)
+            plugin._gate.unmark_running(UMO)
+
+        assert failed and result["ok"] is False
+        assert (UMO in plugin._recent_image_events) is not invalidate_during_save
+        assert plugin._coordinator._total_bytes == (0 if invalidate_during_save else 4)
+
+    with_plugin(tmp_path, scenario, enabled_message_trigger=False)
+
+
+@pytest.mark.parametrize("invalidation", [None, "before_stop", "after_stop"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_combined_whitelist_disable_rollback_restores_current_material(
+    tmp_path, invalidation: str | None, cancelled: bool
+) -> None:
+    async def scenario(plugin, main):
+        event = object()
+        image = SimpleNamespace(prepared_source="data:image/png;base64,YQ==")
+        plugin._state_for(UMO)
+        plugin._coordinator.record_event(UMO, event, 1.0)
+        plugin._coordinator.capture_images(UMO, 1.0, [image])
+        running = asyncio.create_task(asyncio.Event().wait())
+        plugin._running_check_tasks[UMO] = running
+        original_persist = plugin._persist_config
+        original_stop = plugin._scheduler.stop_patrol
+        first_write = True
+
+        async def persist():
+            nonlocal first_write
+            if first_write:
+                first_write = False
+                if invalidation == "before_stop":
+                    plugin._coordinator.invalidate(UMO)
+            await original_persist()
+
+        async def fail_stop():
+            await original_stop()
+            if invalidation == "after_stop":
+                plugin._coordinator.invalidate(UMO)
+            if cancelled:
+                raise asyncio.CancelledError
+            raise OSError("controlled stop failure")
+
+        plugin._persist_config = persist
+        plugin._scheduler.stop_patrol = fail_stop
+        try:
+            sys.modules["astrbot.api.web"].request.payload = {
+                "whitelist_sessions": [],
+                "enabled": False,
+            }
+            if cancelled:
+                with pytest.raises(asyncio.CancelledError):
+                    await webapi_module(main)._api_post_config(plugin)
+            else:
+                result = await webapi_module(main)._api_post_config(plugin)
+                assert result["ok"] is False
+        finally:
+            plugin._persist_config = original_persist
+            plugin._scheduler.stop_patrol = original_stop
+            plugin._running_check_tasks.pop(UMO)
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+        assert plugin.settings.enabled and plugin.runtime_enabled
+        assert plugin.settings.whitelist == {UMO}
+        assert plugin._last_events.get(UMO) is (event if invalidation is None else None)
+        assert (UMO in plugin._recent_image_events) is (invalidation is None)
+        assert plugin._coordinator._total_bytes == (4 if invalidation is None else 0)
+
+    with_plugin(tmp_path, scenario, enabled_message_trigger=False)
+
+
+def test_config_rollback_keeps_concurrent_decisions_and_restores_pruned_ones(tmp_path) -> None:
+    async def scenario(plugin, main):
+        removed_umo = "fake:group:456"
+        new_umo = "fake:group:789"
+        pipeline = sys.modules[f"{PACKAGE}.session_pipeline"]
+        plugin._state_for(removed_umo)
+        for umo in (UMO, removed_umo):
+            pipeline.record_decision(
+                plugin._last_decisions, umo, "before", should_reply=False, reason="before save"
+            )
+        original_persist = plugin._persist_config
+        failed = False
+
+        async def fail_after_decisions():
+            nonlocal failed
+            if not failed:
+                failed = True
+                for umo in (UMO, new_umo):
+                    pipeline.record_decision(
+                        plugin._last_decisions,
+                        umo,
+                        "during",
+                        should_reply=True,
+                        reason="during save",
+                    )
+                raise OSError("controlled config failure")
+            return await original_persist()
+
+        plugin._persist_config = fail_after_decisions
+        try:
+            sys.modules["astrbot.api.web"].request.payload = {"whitelist_sessions": [UMO, new_umo]}
+            result = await webapi_module(main)._api_post_config(plugin)
+        finally:
+            plugin._persist_config = original_persist
+
+        assert failed and result["ok"] is False
+        assert {umo: decision["reason"] for umo, decision in plugin._last_decisions.items()} == {
+            UMO: "during save",
+            removed_umo: "before save",
+            new_umo: "during save",
+        }
+
+    with_plugin(tmp_path, scenario, whitelist_sessions=[UMO, "fake:group:456", "fake:group:789"])
+
+
 @pytest.mark.parametrize("invalidate_after_cancel", [False, True])
 def test_rollback_reschedules_check_scheduled_inside_the_window(
     tmp_path, invalidate_after_cancel: bool

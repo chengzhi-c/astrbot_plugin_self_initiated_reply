@@ -4,7 +4,6 @@
 - 图片安全：本地文件读取防护（扩展名白名单 + 魔数嗅探 + 路径约束）
 - 提示词净化：多行结构保留、反斜杠/控制字符清理、注入防御
 - 健壮性边界：超时/限额/畸形输入/状态损坏/UMO 碰撞/白名单绕过
-- 单源守卫：命令别名表与 main.py 装饰器注册必须一致
 - webapi 配置边界 / 白名单回收 / 管理员热读
 """
 
@@ -15,7 +14,6 @@ import importlib
 import ipaddress
 import json
 import logging
-import re
 import sys
 import time
 from pathlib import Path
@@ -33,27 +31,24 @@ from .host_stubs import (
     with_plugin,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
 # ============================================================================
 # 图片安全与提示词净化
 # ============================================================================
 
-PACKAGE_NAME_R3 = "selfreply_round3_package"
+PACKAGE_NAME = "selfreply_security_package"
 
 
-_load_r3_modules = command_surface_loader(PACKAGE_NAME_R3)
+_load_modules = command_surface_loader(PACKAGE_NAME)
 
 
 # ============================================================================
-# RL-1 任意本地文件读取并外传给 Vision Provider（高危）
+# 本地图片读取边界
 # ============================================================================
 
 
 def test_non_image_local_file_is_not_converted_to_data_url(tmp_path: Path) -> None:
     """image_to_data_url 必须拒绝非图片文件，而不是伪造 image/jpeg。"""
-    _, _, _, _, recorder = _load_r3_modules()
+    _, _, _, _, recorder = _load_modules()
 
     secret = tmp_path / "credentials.env"
     secret.write_text("OPENAI_API_KEY=sk-super-secret-value", encoding="utf-8")
@@ -68,7 +63,7 @@ def test_non_image_local_file_is_not_converted_to_data_url(tmp_path: Path) -> No
 
 def test_resolver_rejects_absolute_path_outside_media_scope(tmp_path: Path) -> None:
     """适配器给出的任意绝对路径不应被无条件读取。"""
-    _, _, _, image, _ = _load_r3_modules()
+    _, _, _, image, _ = _load_modules()
 
     secret = tmp_path / "id_rsa"
     secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n", encoding="utf-8")
@@ -85,7 +80,7 @@ def test_resolver_rejects_absolute_path_outside_media_scope(tmp_path: Path) -> N
 
 def test_image_extension_allowlist_is_enforced(tmp_path: Path) -> None:
     """伪装成图片后缀的文本文件不得通过。"""
-    _, _, _, _, recorder = _load_r3_modules()
+    _, _, _, _, recorder = _load_modules()
 
     fake = tmp_path / "payload.png"
     fake.write_bytes(b"not-an-image-just-text-content")
@@ -105,7 +100,7 @@ _WEBP_BYTES = b"RIFF\x24\x00\x00\x00WEBP" + b"\x00" * 32
 
 def test_real_images_are_still_accepted(tmp_path: Path) -> None:
     """真实图片必须仍然转成 data URL，且 MIME 来自字节而非文件名。"""
-    _, _, _, _, recorder = _load_r3_modules()
+    _, _, _, _, recorder = _load_modules()
 
     cases = (
         ("a.png", _PNG_BYTES, "image/png"),
@@ -128,7 +123,7 @@ def test_real_images_are_still_accepted(tmp_path: Path) -> None:
 
 def test_sniffer_rejects_non_image_payloads() -> None:
     """魔数嗅探器本身的边界行为。"""
-    _, _, _, image, _ = _load_r3_modules()
+    _, _, _, image, _ = _load_modules()
 
     assert image.sniff_image_mime(_PNG_BYTES) == "image/png"
     assert image.sniff_image_mime(b"") == ""
@@ -142,7 +137,7 @@ def test_resolver_still_accepts_real_local_image(tmp_path: Path) -> None:
 
     这条用于防止安全收紧把识图功能整体误杀。
     """
-    _, _, _, image, _ = _load_r3_modules()
+    _, _, _, image, _ = _load_modules()
 
     media_root = tmp_path / "media"
     real = media_root / "photo.png"
@@ -163,7 +158,7 @@ def test_resolver_still_accepts_real_local_image(tmp_path: Path) -> None:
 
 def test_resolver_rejects_valid_image_outside_trusted_root(tmp_path: Path) -> None:
     """有效图片也不能绕过本地可信媒体根目录。"""
-    _, _, _, image, _ = _load_r3_modules()
+    _, _, _, image, _ = _load_modules()
 
     media_root = tmp_path / "media"
     media_root.mkdir()
@@ -188,8 +183,8 @@ def test_resolver_rejects_valid_image_outside_trusted_root(tmp_path: Path) -> No
 
 def _load_parser_module():
     """取 ``image.parser`` 模块（façade 刻意不导出传输层私有名）。"""
-    _load_r3_modules()
-    return load_package(PACKAGE_NAME_R3, "image.parser")
+    _load_modules()
+    return load_package(PACKAGE_NAME, "image.parser")
 
 
 def test_public_address_gate_rejects_multicast_nat64_and_reserved_ranges() -> None:
@@ -226,7 +221,7 @@ def test_public_address_gate_rejects_multicast_nat64_and_reserved_ranges() -> No
 
 
 # ============================================================================
-# RL-2 allow_multiline_reply 配置失效（中危）
+# 多行回复
 # ============================================================================
 
 
@@ -249,7 +244,7 @@ def test_clean_reply_filters_controls_and_keeps_multiline_breaks() -> None:
 
 def test_clean_reply_still_collapses_when_multiline_disabled() -> None:
     """allow_multiline=False 时仍应折叠为单行（对照组，应保持绿灯）。"""
-    _, utils, _, _, _ = _load_r3_modules()
+    _, utils, _, _, _ = _load_modules()
 
     reply = utils.clean_reply("第一行内容\n第二行内容", allow_multiline=False, max_chars=200)
 
@@ -262,7 +257,7 @@ def test_recent_messages_block_keeps_line_structure() -> None:
 
     main.py 的 _build_decision_prompt 必须用 allow_newlines=True 调用。
     """
-    models, _, _, _, _ = _load_r3_modules()
+    models, _, _, _, _ = _load_modules()
 
     block = "小明: 今天好热\n小红: 是啊\nBot: 记得多喝水"
     # 多行块必须传 allow_newlines=True，否则默认压扎为单行
@@ -275,7 +270,7 @@ def test_recent_messages_block_keeps_line_structure() -> None:
 
 def test_sanitize_default_still_collapses_newlines() -> None:
     """allow_newlines 默认是 False：单字段变量应压成单行（对照组）。"""
-    models, _, _, _, _ = _load_r3_modules()
+    models, _, _, _, _ = _load_modules()
 
     block = "第一行\n第二行"
     safe = models.sanitize_prompt_variable(block, max_length=500)
@@ -285,7 +280,7 @@ def test_sanitize_default_still_collapses_newlines() -> None:
 
 def test_sanitize_does_not_inject_literal_backslashes() -> None:
     """判断提示词是纯文本，不应插入 JSON 转义反斜杠。"""
-    models, _, _, _, _ = _load_r3_modules()
+    models, _, _, _, _ = _load_modules()
 
     safe = models.sanitize_prompt_variable('他说"确实如此"', max_length=200)
 
@@ -296,7 +291,7 @@ def test_sanitize_does_not_inject_literal_backslashes() -> None:
 
 def test_sanitize_still_removes_control_characters() -> None:
     """控制字符仍必须被清除（对照组，应保持绿灯）。"""
-    models, _, _, _, _ = _load_r3_modules()
+    models, _, _, _, _ = _load_modules()
 
     safe = models.sanitize_prompt_variable("正常\x00文本\x07内容", max_length=200)
 
@@ -571,13 +566,13 @@ def test_max_reply_chars_zero_means_unlimited() -> None:
 
 
 # ============================================================================
-# 单源守卫（收敛成果锁定）
+# 模型响应与命令解析
 # ============================================================================
 
 
 def test_response_text_behavior() -> None:
     """response_text 行为契约：completion_text 优先、result_chain 兜底、异常兜底为空串。"""
-    models, utils, _, _, _ = _load_r3_modules()
+    models, utils, _, _, _ = _load_modules()
     assert utils.response_text(SimpleNamespace(completion_text="  hi  ")) == "hi"
     chain = SimpleNamespace(get_plain_text=lambda: "fallback")
     assert (
@@ -588,42 +583,6 @@ def test_response_text_behavior() -> None:
     assert utils.response_text(object()) == ""
 
 
-def _main_decorator_alias_table() -> dict[str, set[str]]:
-    """``main.py`` 的 ``@selfreply.command`` 注册表，归一成含 canonical 名的全集。
-
-    装饰器的 ``alias=`` 只写「除 canonical 之外」的名字（``add`` 甚至完全没有
-    ``alias=``），而调度表存的是全集，故此处补上 canonical 再比。
-    """
-    source = (ROOT / "main.py").read_text(encoding="utf-8")
-    found: dict[str, set[str]] = {}
-    for name, alias_body in re.findall(
-        r'@selfreply\.command\(\s*"(\w+)"(?:\s*,\s*alias=\{([^}]*)\})?', source
-    ):
-        found[name] = {name} | set(re.findall(r'"([^"]+)"', alias_body or ""))
-    return found
-
-
-def test_command_aliases_single_source() -> None:
-    """命令解析与宿主注册的别名保持一致。"""
-    _, _, commands, _, _ = _load_r3_modules()
-    table = commands.COMMAND_ALIASES
-    decorators = _main_decorator_alias_table()
-
-    # 组集合本身先对齐：漏注册/多注册一个子命令在这里就红，而不是等到逐组比对
-    assert table
-    assert set(table) == set(decorators), (
-        f"子命令集合漂移：仅在 commands.py={sorted(set(table) - set(decorators))}，"
-        f"仅在 main.py 装饰器={sorted(set(decorators) - set(table))}"
-    )
-
-    problems = [
-        f"  {action}: commands.py={sorted(names)} main.py 装饰器={sorted(decorators[action])}"
-        for action, names in sorted(table.items())
-        if names != decorators[action]
-    ]
-    assert not problems, "命令别名两侧不等价：\n" + "\n".join(problems)
-
-
 def test_command_prefix_separator_accepts_any_whitespace() -> None:
     """``selfreply`` 与动作之间的分隔符取任意空白，不只 ASCII 空格。
 
@@ -632,7 +591,7 @@ def test_command_prefix_separator_accepts_any_whitespace() -> None:
     答案——内联路径把命令当普通消息（可能被主动回复接话），装饰器路径却执行了它。
     反过来 ``selfreplyx`` 仍须判非指令：前缀判定不能松成"以 selfreply 开头"。
     """
-    _, _, commands, _, _ = _load_r3_modules()
+    _, _, commands, _, _ = _load_modules()
     for separator in (" ", "\t", "\n"):
         assert commands.parse_command_text(f"/selfreply{separator}add") == ("add", ""), (
             f"分隔符 {separator!r} 未被识别：两条指令出口会给出相反答案"

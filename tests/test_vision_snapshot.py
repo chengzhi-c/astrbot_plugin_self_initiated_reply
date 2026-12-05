@@ -42,6 +42,7 @@ async def test_decision_vision_keeps_target_when_history_read_receives_new_image
         recent_image_events={},
         gate=gate,
         cancel_delay=lambda *_: None,
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda *_: None,
     )
     service = vision_mod.VisionService(
@@ -51,9 +52,9 @@ async def test_decision_vision_keeps_target_when_history_read_receives_new_image
         source_cache_dir=tmp_path / "images",
         data_root=tmp_path,
         coordinator=coordinator,
-        gate=gate,
         is_stopping=lambda: False,
         track_background_task=asyncio.create_task,
+        quarantine_task=lambda _task, _reason: None,
     )
     coordinator.capture_images(
         umo, target_at, [support.ImageInfo(url=source_a, prepared_source=source_a)]

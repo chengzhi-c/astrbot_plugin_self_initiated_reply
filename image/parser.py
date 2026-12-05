@@ -44,7 +44,6 @@ from ..utils import (
     redact_exc_text,
     redact_url,
     response_text,
-    strip_log_control,
 )
 from ._support import (
     ALLOWED_IMAGE_PORTS,
@@ -594,7 +593,7 @@ class ImageParser:
     async def _run_concurrent(
         images: list[ImageInfo], fn: Any, *, max_concurrent: int, error_value: Any
     ) -> list[Any]:
-        """并发执行 fn(image) 并保持输入顺序（三个批方法共用模板）。
+        """并发执行 fn(image) 并保持输入顺序。
 
         ``return_exceptions`` 隔离单图异常：一张图的漏网异常不得取消同批其余
         快照。取消（CancelledError）是控制流，原样上抛。
@@ -834,6 +833,16 @@ class ImageParser:
             error_value=None,
         )
 
+    async def resolve_batch(self, images: list[ImageInfo]) -> list[str]:
+        """Snapshot images in the inline format supported by AstrBot 4.23+."""
+        sources = await self._run_concurrent(
+            images,
+            self._resolve_image_url,
+            max_concurrent=VISION_MAX_CONCURRENT,
+            error_value=None,
+        )
+        return ["base64://" + source.partition(",")[2] for source in sources if source]
+
     async def _resolve_image_url(self, image_info: ImageInfo) -> str | None:
         """把一条图片记录解析成可交给 Vision 的 data URL，按可用性顺序尝试四条来源。
 
@@ -991,12 +1000,9 @@ class ImageParser:
             if not any(
                 candidate == root or root in candidate.parents for root in self._allowed_local_roots
             ):
-                # 文件名可含控制字符（Linux 允许换行）：直接插值能把一条警告
-                # 拆成两行，伪造出后续日志。
                 logger.warning(
-                    "[%s] rejected local image outside trusted roots: %s",
+                    "[%s] rejected local image outside trusted roots",
                     PLUGIN_ID,
-                    strip_log_control(path),
                 )
                 return None
             return MessageRecorderBridge.image_to_data_url(candidate)

@@ -39,30 +39,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # 命令入口与生命周期
 # ============================================================================
 
-PACKAGE_NAME_R3 = "selfreply_regressions_package"
+PACKAGE_NAME = "selfreply_regressions_package"
 
 
-_load_r3_modules = command_surface_loader(PACKAGE_NAME_R3)
+_load_modules = command_surface_loader(PACKAGE_NAME)
 
 
 def _load_plugin_module(module: str):
     """在本文件的动态包名下加载单个插件模块。
 
-    与 ``_load_r3_modules`` 同包，两侧取到的模块对象身份一致；本文件可独立运行，
+    与 ``_load_modules`` 同包，两侧取到的模块对象身份一致；本文件可独立运行，
     不依赖其他用例文件先跑（stub 安装幂等）。
     """
     install_astrbot_stubs()
-    return load_package(PACKAGE_NAME_R3, module)
-
-
-# ============================================================================
-# RL-4 任意用户可触发命令并吞掉事件（中危）
-# ============================================================================
-
-
-# RL-5（Web 配置读取失败返回 None）的守卫已迁至
-# test_webapi.py::test_api_get_config_error_path，那里是真调 API 断言
-# 载荷形状，比在 except 尾段里搜 "return" 更直接，也不会因重排 except 而误红。
+    return load_package(PACKAGE_NAME, module)
 
 
 def test_leading_mention_strip_only_removes_at_form() -> None:
@@ -72,7 +62,7 @@ def test_leading_mention_strip_only_removes_at_form() -> None:
     于是 ``[chat]`` / ``[data]`` / ``[cat]`` 开头的消息前缀会在入历史时
     被静默删除，进判断模型的消息文本与群里实际发言不符。
     """
-    _, utils, _, _, _ = _load_r3_modules()
+    _, utils, _, _, _ = _load_modules()
     assert utils.strip_leading_mentions("[At:123] 你好") == "你好"
     assert utils.strip_leading_mentions("[At:123][At:456] 你好") == "你好"
     assert utils.strip_leading_mentions("[chat] 你好") == "[chat] 你好"
@@ -81,7 +71,7 @@ def test_leading_mention_strip_only_removes_at_form() -> None:
 
 
 # ============================================================================
-# RL-6 会话代次表无界增长（低危）
+# 图片缓存与会话回收
 # ============================================================================
 
 
@@ -93,7 +83,7 @@ def test_image_cache_cleanup_has_manual_api_and_startup_sweep(tmp_path: Path) ->
     构造同步完成；防回归的锚点是“不等首个周期”（周期下限 60s，等待
     上限 2s，量级上不可能混淌）。
     """
-    models, _, _, _, _ = _load_r3_modules()
+    models, _, _, _, _ = _load_modules()
     cache_dir = tmp_path / "data" / models.PLUGIN_ID / "image_cache"
     cache_dir.mkdir(parents=True)
     expired = cache_dir / "expired.png"
@@ -1182,10 +1172,10 @@ def test_add_command_reports_capacity_rejection(tmp_path: Path) -> None:
 
     async def scenario(plugin, main):
         # 自给自足地取指令面模块：同文件其余用例依赖「前一条用例先加载过
-        # PACKAGE_NAME_R3」的顺序隐式前提，单跑会 KeyError。这里显式加载，
+        # PACKAGE_NAME」的顺序隐式前提，单跑会 KeyError。这里显式加载，
         # 不复制那个脆弱点。
         commands = _load_plugin_module("commands")
-        models = sys.modules[f"{PACKAGE_NAME_R3}.models"]
+        models = sys.modules[f"{PACKAGE_NAME}.models"]
         event = make_event()
         # 满员白名单：新会话必然进不去
         plugin.settings.whitelist = {
@@ -1252,8 +1242,8 @@ def test_check_command_force_cancels_in_flight_check(tmp_path: Path) -> None:
     async def scenario(plugin, main):
         # 自足加载：本文件其余用例多数依赖文件内先跑某个用例把包装进
         # sys.modules，单独跑会 KeyError。这里显式加载，单跑也成立。
-        _load_r3_modules()
-        commands = sys.modules[f"{PACKAGE_NAME_R3}.commands"]
+        _load_modules()
+        commands = sys.modules[f"{PACKAGE_NAME}.commands"]
         event = make_event()
         plugin.settings.whitelist = {UMO}
         plugin.settings.min_silence_sec = 0

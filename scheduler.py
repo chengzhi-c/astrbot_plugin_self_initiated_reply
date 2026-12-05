@@ -76,7 +76,7 @@ class SessionScheduler:
         delay_tasks: dict[str, asyncio.Task[Any]],
         running_check_tasks: dict[str, asyncio.Task[Any]],
         background_tasks: set[asyncio.Task[Any]],
-        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
+        quarantine_task: Callable[[asyncio.Task[Any], str], None],
     ) -> None:
         self.settings = settings
         self._gate = gate
@@ -455,8 +455,7 @@ class SessionScheduler:
         stale = [item for item in removable if now - item[0] >= stale_cutoff]
         for active_at, umo in stale:
             self._clear_event(umo, active_at)
-            # 裁决条目与事件缓存同生命周期：不同步回收，静默会话的条目只增不减
-            # （上限只是白名单规模 1000），并被 GET /status 整表回显。
+            # 裁决与事件同步回收，避免长期保留静默会话的旧理由。
             self._last_decisions.pop(umo, None)
 
         # 只做纯内存的图片索引回收：本方法由 on_message（协程）同步调用，
@@ -691,13 +690,7 @@ class SessionScheduler:
                 task.cancel()
             done, _ = await asyncio.wait({task}, timeout=max(0.0, PATROL_STOP_TIMEOUT_SEC))
             if not done:
-                if self._quarantine_task:
-                    self._quarantine_task(task, "patrol stop deadline exceeded")
-                else:
-                    logger.warning(
-                        "[%s] patrol task ignored stop deadline and is unregistered",
-                        PLUGIN_ID,
-                    )
+                self._quarantine_task(task, "patrol stop deadline exceeded")
             else:
                 try:
                     task.result()

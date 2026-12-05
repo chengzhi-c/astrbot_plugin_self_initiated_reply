@@ -13,6 +13,7 @@ import asyncio
 import importlib
 import json
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -244,10 +245,10 @@ def _make_runner(
         calls["image_args"] = (enabled, provider_id)
         return image_context
 
-    background_tasks: set[asyncio.Task] = set()
+    async def get_image_urls(umo, *, before):
+        return []
 
-    def discard(task: asyncio.Task) -> None:
-        background_tasks.discard(task)
+    background_tasks: set[asyncio.Task] = set()
 
     runner = generation_mod.GenerationRunner(
         settings=settings,
@@ -258,9 +259,11 @@ def _make_runner(
         call_hook=hook,
         grace_stop_sec=lambda: grace_sec,
         background_tasks=background_tasks,
-        discard_background=discard,
         build_image_context=build_image_context,
+        get_image_urls=get_image_urls,
         last_events={},
+        quarantine_task=lambda task, _reason: background_tasks.add(task),
+        is_stopping=lambda: False,
     )
     if enforce is not None:
         runner.enforce_final_tool_policy = enforce
@@ -1404,54 +1407,6 @@ async def test_quarantined_run_keeps_tool_send_tracker(tmp_path: Path, channel: 
     assert runner._context.send_message is context_send
 
 
-async def test_timeout_without_quarantine_registry_keeps_send_tracker(tmp_path: Path) -> None:
-    """隔离回调独立于可选注册表执行，避免后台 runner 绕过发送闸门。"""
-    installed: dict[str, object] = {}
-
-    async def capture_tracker(event_obj, _event_type, _req):
-        # hook 在 tracker 装好之后调用：此刻取到的就是已安装的 tracked_send。
-        installed["send"] = vars(event_obj)["send"]
-        return False
-
-    _, models, runner, runtime, _, background_tasks = _make_runner(
-        tmp_path,
-        {"generation_timeout_sec": 0.05},
-        grace_sec=0.01,
-        hook=capture_tracker,
-    )
-    event = FakeEvent()
-    runner._last_events["s1"] = event
-    release = asyncio.Event()
-    # 构造默认值：没有隔离注册表的 runner（插件装配里它由 main 注入）
-    assert runner._quarantine_task is None
-
-    async def noncooperative_run(_runner):
-        while not release.is_set():
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                continue
-        if False:
-            yield None
-
-    runtime.run = lambda _runner, **_kwargs: noncooperative_run(_runner)
-
-    text, returned_ledger = await runner.generate("s1", _state(models), force=True)
-    # 先收敛 stubborn 任务再断言：断言失败时也不能留下吞取消的孤儿任务
-    release.set()
-    for task in list(background_tasks):
-        await asyncio.wait_for(task, timeout=1)
-    await asyncio.sleep(0)
-
-    assert text == ""
-    assert vars(event).get("send") is installed["send"], (
-        "没有注入隔离表时 on_quarantine 未回调：run.quarantined 停在 False，"
-        "cleanup 摘掉 tracker，被隔离到后台的 agent 之后每次工具直发都是裸发"
-    )
-    assert not background_tasks
-    assert returned_ledger.direct_send_count == 0
-
-
 async def test_sealed_ledger_tool_send_is_gate_rejected_not_raised(tmp_path: Path) -> None:
     """隔离 runner 可能迟到直发；已封账本以抑制结果拒绝，保持失败计数可记录。"""
     _, models, runner, _, _, _ = _make_runner(tmp_path)
@@ -1918,7 +1873,11 @@ async def test_main_agent_build_config_survives_non_numeric_tool_call_timeout(
 
 
 async def test_build_context_text_merges_history_and_image(tmp_path: Path) -> None:
-    _, models, runner, _, _, _ = _make_runner(tmp_path, image_context="[图片描述]")
+    _, models, runner, _, _, _ = _make_runner(
+        tmp_path,
+        {"vision_main_enabled": True, "vision_provider_id": "caption-provider"},
+        image_context="[图片描述]",
+    )
     state = _state(models, recent=[("user", "新消息", 990.0)])
     text = await runner.build_context_text("s1", state)
     assert "新消息" in text
@@ -1943,6 +1902,36 @@ async def test_build_context_text_uses_main_vision_settings(tmp_path: Path) -> N
     assert calls["image_args"] == (True, "main-vision")
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_native_vision_uses_original_message_snapshot(tmp_path, enabled):
+    _, models, runner, runtime, calls, _ = _make_runner(
+        tmp_path, {"vision_main_enabled": enabled, "proactive_provider_id": "reply-model"}
+    )
+    event = FakeEvent()
+    runner._last_events["s1"] = event
+    provider = object()
+    runner._context.get_provider_by_id = lambda _provider_id: provider
+    state = _state(models, recent=[("user", "原来的照片", 100)])
+
+    async def sources(_umo, *, before):
+        assert before == 100
+        state.last_active_at = 101
+        state.recent.append(models.MessageRecord("user", "other", "后来的照片", 101))
+        await asyncio.sleep(0)
+        return ["cached-original.png"]
+
+    runner._get_image_urls = sources
+    reply, _ = await runner.generate("s1", state, force=True)
+
+    assert reply == "你好呀"
+    req = runtime.built_reqs[0]
+    assert req.image_urls == (["cached-original.png"] if enabled else [])
+    assert "原来的照片" in req.prompt
+    assert "后来的照片" not in req.prompt
+    assert runtime.build_kwargs[0]["provider"] is provider
+    assert calls["image"] == 0
+
+
 async def test_vision_context_failure_degrades_without_dropping_reply(
     tmp_path: Path,
     caplog,
@@ -1953,7 +1942,9 @@ async def test_vision_context_failure_degrades_without_dropping_reply(
     回复，用户什么都收不到，而日志只有一条 proactive prompt build failed——把
     排障引向 prompt 组装，与真正的识图故障无关。
     """
-    generation_mod, models, runner, _, _, _ = _make_runner(tmp_path)
+    generation_mod, models, runner, _, _, _ = _make_runner(
+        tmp_path, {"vision_main_enabled": True, "vision_provider_id": "caption-provider"}
+    )
     runner._last_events["s1"] = FakeEvent()
 
     async def boom(umo, enabled, provider_id, before=None):
@@ -2059,6 +2050,16 @@ def test_forged_close_tag_cannot_escape_envelope() -> None:
     close = prompt.find("</recent_chat>")
     assert injected != -1, "注入文本被整段丢弃，本函数应中和而非删除"
     assert injected < close, "注入文本逃出信封"
+
+
+def test_incomplete_envelope_tag_does_not_stall_prompt_building() -> None:
+    generation = _generation_module()
+    context = "Bot: </recent_chat " + " " * 2000 + "a"
+    started = time.perf_counter()
+    prompt = generation.build_proactive_prompt("balanced", context, inherit_tools=False)
+    elapsed = time.perf_counter() - started
+    assert context in prompt
+    assert elapsed < 1.0, f"prompt construction blocked for {elapsed:.2f}s"
 
 
 def test_envelope_neutralizer_tolerates_whitespace_and_case() -> None:
@@ -2386,9 +2387,11 @@ def test_fallback_chain_is_passed_through_untouched(caplog) -> None:
         call_hook=None,
         grace_stop_sec=lambda: 3.0,
         background_tasks=None,
-        discard_background=None,
         build_image_context=None,
+        get_image_urls=None,
         last_events={},
+        quarantine_task=lambda _task, _reason: None,
+        is_stopping=lambda: False,
     )
     with caplog.at_level(logging.WARNING):
         runner.main_agent_build_config("umo::g1")

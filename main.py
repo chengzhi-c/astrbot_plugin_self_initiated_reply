@@ -21,6 +21,7 @@ from astrbot.api.star import Context, Star, register
 
 from .adapters import AstrBotBridge
 from .commands import (
+    COMMAND_ALIASES,
     dispatch_command_action,
     help_text,
 )
@@ -239,6 +240,7 @@ class SelfInitiatedReplyPlugin(Star):
             recent_image_events=self._recent_image_events,
             gate=self._gate,
             cancel_delay=lambda umo, force: self._scheduler.cancel_delay(umo, force=force),
+            cancel_captures=lambda umo: self._vision.cancel_captures(umo),
             notify_silence=lambda umo: self._scheduler.notify_activity(umo),
         )
         self._vision = VisionService(
@@ -248,7 +250,6 @@ class SelfInitiatedReplyPlugin(Star):
             source_cache_dir=self._image_cache_dir,
             data_root=self._data_root,
             coordinator=self._coordinator,
-            gate=self._gate,
             is_stopping=lambda: self._stopping,
             track_background_task=self._track_background_task,
             quarantine_task=self._quarantine_task,
@@ -301,8 +302,8 @@ class SelfInitiatedReplyPlugin(Star):
             call_hook=lambda event, event_type, req: call_event_hook(event, event_type, req),
             grace_stop_sec=lambda: GRACEFUL_STOP_GRACE_SEC,
             background_tasks=self._background_tasks,
-            discard_background=self._background_tasks.discard,
             build_image_context=self._vision.build_context,
+            get_image_urls=self._vision.get_image_urls,
             last_events=self._last_events,
             is_stopping=lambda: self._stopping,
             quarantine_task=self._quarantine_task,
@@ -544,26 +545,30 @@ class SelfInitiatedReplyPlugin(Star):
             }
             images = self._coordinator.snapshot_images()
             delayed = set(self._delay_tasks)
-            cleared_events: dict[str, tuple[Any, float, int]] = {}
+            cleared_generations: dict[str, int] = {}
 
-            def record_removed_events() -> None:
-                for session, (event, active_at) in events.items():
-                    if session not in self._last_events:
-                        cleared_events[session] = (event, active_at, self._gate.advance(session))
+            def record_removed_sessions() -> None:
+                for session in events.keys() | images.keys():
+                    if (
+                        session not in self._last_events
+                        and session not in self._recent_image_events
+                    ):
+                        cleared_generations[session] = self._gate.advance(session)
 
             try:
-                return await self._whitelist.remove(umo, after_replace=record_removed_events)
+                return await self._whitelist.remove(umo, after_replace=record_removed_sessions)
             except BaseException:
                 # 与设置页回滚同源：只恢复这次清掉、且未再次失效的会话资源。
-                for session, (event, active_at, generation) in cleared_events.items():
-                    if (
-                        self._gate.is_current(session, generation)
-                        and session_whitelisted(session, self.settings.whitelist)
-                        and session not in self._last_events
+                for session, generation in cleared_generations.items():
+                    if not self._gate.is_current(session, generation) or not session_whitelisted(
+                        session, self.settings.whitelist
                     ):
+                        continue
+                    if session in images:
+                        self._coordinator.restore_images({session: images[session]})
+                    if session in events and session not in self._last_events:
+                        event, active_at = events[session]
                         self._coordinator.record_event(session, event, active_at)
-                        if session in images:
-                            self._coordinator.restore_images({session: images[session]})
                         if session in delayed:
                             self._scheduler.schedule_delayed_check(
                                 session,
@@ -574,7 +579,7 @@ class SelfInitiatedReplyPlugin(Star):
                             )
                 raise
             finally:
-                for session, (_event, _active_at, generation) in cleared_events.items():
+                for session, generation in cleared_generations.items():
                     if not session_whitelisted(
                         session, self.settings.whitelist
                     ) and self._gate.is_current(session, generation):
@@ -639,14 +644,14 @@ class SelfInitiatedReplyPlugin(Star):
         yield event.plain_result(help_text())
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("help", alias={"h"})
+    @selfreply.command("help", alias=COMMAND_ALIASES["help"] - {"help"})
     async def selfreply_help(self, event: AstrMessageEvent) -> CommandReply:
         """帮助：显示主动回复指令说明。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "help"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("status", alias={"stat"})
+    @selfreply.command("status", alias=COMMAND_ALIASES["status"] - {"status"})
     async def selfreply_status(self, event: AstrMessageEvent) -> CommandReply:
         """状态：查看运行状态、判断模型和白名单信息。"""
         self._set_command_handled(event)
@@ -654,49 +659,49 @@ class SelfInitiatedReplyPlugin(Star):
         yield event.plain_result(await self._command_text(event, "status"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("list", alias={"ls", "whitelist"})
+    @selfreply.command("list", alias=COMMAND_ALIASES["list"] - {"list"})
     async def selfreply_list(self, event: AstrMessageEvent) -> CommandReply:
         """列表：查看主动回复白名单。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "list"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("add")
+    @selfreply.command("add", alias=COMMAND_ALIASES["add"] - {"add"})
     async def selfreply_add(self, event: AstrMessageEvent) -> CommandReply:
         """加入：将当前会话加入主动回复白名单。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "add"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("remove", alias={"rm", "del", "delete"})
+    @selfreply.command("remove", alias=COMMAND_ALIASES["remove"] - {"remove"})
     async def selfreply_remove(self, event: AstrMessageEvent) -> CommandReply:
         """移除：将当前会话移出主动回复白名单。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "remove"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("check", alias={"test"})
+    @selfreply.command("check", alias=COMMAND_ALIASES["check"] - {"check"})
     async def selfreply_check(self, event: AstrMessageEvent) -> CommandReply:
         """检查：手动测试一次主动回复，可附带测试内容。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "check"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("on", alias={"enable", "start"})
+    @selfreply.command("on", alias=COMMAND_ALIASES["on"] - {"on"})
     async def selfreply_on(self, event: AstrMessageEvent) -> CommandReply:
         """开启：启用主动回复运行，重启后保持。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "on"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("off", alias={"disable", "pause", "stop"})
+    @selfreply.command("off", alias=COMMAND_ALIASES["off"] - {"off"})
     async def selfreply_off(self, event: AstrMessageEvent) -> CommandReply:
         """关闭：暂停主动回复运行，重启后保持。"""
         self._set_command_handled(event)
         yield event.plain_result(await self._command_text(event, "off"))
 
     @permission_type(PermissionType.ADMIN)
-    @selfreply.command("debug", alias={"diag", "diagnose"})
+    @selfreply.command("debug", alias=COMMAND_ALIASES["debug"] - {"debug"})
     async def selfreply_debug(self, event: AstrMessageEvent) -> CommandReply:
         """调试：查看当前会话、发送者和触发识别信息。"""
         self._set_command_handled(event)

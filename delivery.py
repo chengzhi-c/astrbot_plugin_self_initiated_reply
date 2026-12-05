@@ -201,7 +201,6 @@ class DeliveryRunner:
         umo: str,
         state: SessionState,
         reply: str,
-        direct_send_count: int,
         *,
         ledger: AttemptLedger,
         expected_generation: int | None,
@@ -218,6 +217,7 @@ class DeliveryRunner:
         照旧从该事件发；真正没有事件可用的时机才回落 context。
         """
         ledger_id = ledger.ledger_id
+        direct_send_count = ledger.direct_send_count
         if self._is_stopping():
             logger.info(
                 "[%s] suppress reply while plugin is stopping ledger_id=%s session=%s",

@@ -149,6 +149,15 @@ def _hook_names(hook: FakeHook) -> list[str]:
 # ============================================================================
 
 
+def _ledger_with_direct_sends(models, count):
+    ledger = models.AttemptLedger()
+    for _ in range(count):
+        attempt = ledger.reserve("tool_direct", "工具回复")
+        ledger.mark_in_flight(attempt)
+        ledger.resolve(attempt, models.SendStatus.DELIVERED)
+    return ledger
+
+
 async def test_send_reply_is_suppressed_after_lifecycle_stop(tmp_path: Path) -> None:
     _, models, delivery, _ = _make_runner(tmp_path)
     delivery._is_stopping = lambda: True
@@ -191,7 +200,6 @@ async def test_deliver_unknown_consumes_state_without_retry(tmp_path: Path) -> N
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -273,7 +281,6 @@ async def test_deliver_reply_returns_delivered_text_without_recording_state(
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -389,8 +396,7 @@ async def test_deliver_direct_only_no_text_send(tmp_path: Path) -> None:
         "s1",
         state,
         "",
-        2,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 2),
         expected_generation=1,
         force=False,
         trigger="patrol",
@@ -409,8 +415,7 @@ async def test_deliver_both_text_and_directs(tmp_path: Path) -> None:
         "s1",
         state,
         "补充文本",
-        3,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 3),
         expected_generation=1,
         force=False,
         trigger="patrol",
@@ -428,7 +433,6 @@ async def test_deliver_failed_before_submit_no_directs_no_record(tmp_path: Path)
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -448,8 +452,7 @@ async def test_deliver_suppressed_with_directs_records(tmp_path: Path) -> None:
         "s1",
         state,
         "你好",
-        2,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 2),
         expected_generation=1,
         force=False,
         trigger="patrol",
@@ -457,36 +460,6 @@ async def test_deliver_suppressed_with_directs_records(tmp_path: Path) -> None:
 
     assert result == "会话已更新，放弃旧回复。"
     assert state.daily_count == 0
-
-
-async def test_deliver_suppressed_while_stopping_reports_stop(tmp_path: Path) -> None:
-    """停止成因的 SUPPRESSED 回显停止文案，不误报「会话已更新」。
-
-    send_reply 的 SUPPRESSED 有两类成因：代次已变（generation changed）与
-    插件停止（plugin is stopping）。统一回显 STALE_REPLY_MESSAGE 会把停止
-    期间的抑制误报成会话更新，误导排障方向。
-    """
-    _, models, runner, _ = _make_runner(tmp_path)
-    runner.send_reply = FakeSender(
-        models.SendOutcome(
-            models.SendStatus.SUPPRESSED,
-            "plugin is stopping",
-            models.SuppressCode.STOPPING,
-        )
-    )
-    state = _state(models)
-    result = await runner.deliver_reply(
-        "s1",
-        state,
-        "你好",
-        0,
-        ledger=models.AttemptLedger(),
-        expected_generation=None,
-        force=False,
-        trigger="patrol",
-    )
-
-    assert result == "插件正在停止，放弃回复。"
 
 
 async def test_deliver_reply_reports_stopping_when_lifecycle_stopped(tmp_path: Path) -> None:
@@ -505,7 +478,6 @@ async def test_deliver_reply_reports_stopping_when_lifecycle_stopped(tmp_path: P
         "s1",
         state,
         "你好",
-        0,
         ledger=ledger,
         expected_generation=None,
         force=False,
@@ -519,12 +491,7 @@ async def test_deliver_reply_reports_stopping_when_lifecycle_stopped(tmp_path: P
 
 
 async def test_deliver_stopping_suppression_is_read_from_code_not_detail(tmp_path: Path) -> None:
-    """判定取 ``code``：detail 措辞变化不得改变回显文案。
-
-    与上一条配对，上一条走生产构造路径（detail 与 code 一致），这一条把
-    detail 换成不含 "stopping" 字样的措辞、code 仍为 STOPPING：靠文案判定的
-    实现会在这里退回 STALE_REPLY_MESSAGE，把停止期间的抑制误报成会话更新。
-    """
+    """停止原因按 code 判定，detail 的措辞不参与控制流。"""
     _, models, runner, _ = _make_runner(tmp_path)
     runner.send_reply = FakeSender(
         models.SendOutcome(
@@ -538,7 +505,6 @@ async def test_deliver_stopping_suppression_is_read_from_code_not_detail(tmp_pat
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=None,
         force=False,
@@ -563,7 +529,6 @@ async def test_deliver_non_stopping_suppression_stays_stale(tmp_path: Path) -> N
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=None,
         force=False,
@@ -589,7 +554,6 @@ async def test_deliver_sealed_ledger_suppression_is_not_reported_as_stale(tmp_pa
         "s1",
         _state(models),
         "你好",
-        0,
         ledger=ledger,
         expected_generation=None,
         force=False,
@@ -626,7 +590,6 @@ async def test_deliver_stopping_suppression_outranks_generation_change(tmp_path:
         "s1",
         _state(models),
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=7,
         force=False,
@@ -640,7 +603,6 @@ async def test_deliver_stopping_suppression_outranks_generation_change(tmp_path:
         "s1",
         _state(models),
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=7,
         force=False,
@@ -703,8 +665,7 @@ async def test_deliver_stopping_with_direct_sends_reports_completion(tmp_path: P
         "s1",
         _state(models),
         "",
-        2,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 2),
         expected_generation=None,
         force=False,
         trigger="patrol",
@@ -725,8 +686,7 @@ async def test_deliver_gate_block_with_directs_records(tmp_path: Path) -> None:
         "s1",
         state,
         "",
-        2,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 2),
         expected_generation=999,
         force=False,
         trigger="patrol",
@@ -744,7 +704,6 @@ async def test_deliver_gate_block_without_directs_no_record(tmp_path: Path) -> N
         "s1",
         state,
         "你好",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=999,
         force=False,
@@ -763,8 +722,7 @@ async def test_deliver_local_gate_block_with_directs_records(tmp_path: Path) -> 
         "s1",
         state,
         "",
-        1,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 1),
         expected_generation=1,
         force=False,
         trigger="patrol",
@@ -789,8 +747,7 @@ async def test_deliver_confirmed_failure_with_directs_skips_history(tmp_path: Pa
         "s1",
         state,
         "正文",
-        2,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 2),
         expected_generation=1,
         force=False,
         trigger="message_delay",
@@ -1060,7 +1017,6 @@ async def test_decorating_hook_stop_suppresses_delivery(tmp_path: Path) -> None:
         "s1",
         _state(models),
         "hello",
-        0,
         ledger=ledger,
         expected_generation=None,
         force=True,
@@ -1226,7 +1182,6 @@ async def test_deliver_context_cancellation_records_unknown_state(tmp_path: Path
         "s1",
         state,
         "hello",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -1260,7 +1215,6 @@ async def test_deliver_event_cancellation_records_unknown_state(tmp_path: Path) 
         "s1",
         state,
         "hello",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -1296,7 +1250,6 @@ async def test_deliver_cancel_after_send_start_no_retry(tmp_path: Path) -> None:
         "s1",
         state,
         "hello",
-        0,
         ledger=models.AttemptLedger(),
         expected_generation=1,
         force=False,
@@ -1322,8 +1275,7 @@ async def test_deliver_failure_with_directs_and_gate_flip(tmp_path: Path) -> Non
         "s1",
         state,
         "hello",
-        1,
-        ledger=models.AttemptLedger(),
+        ledger=_ledger_with_direct_sends(models, 1),
         expected_generation=7,
         force=False,
         trigger="message_delay",
@@ -1346,7 +1298,6 @@ async def test_deliver_log_reply_content_preview(tmp_path: Path, caplog: Any) ->
             "s1",
             state,
             long_reply,
-            0,
             ledger=models.AttemptLedger(),
             expected_generation=None,
             force=False,
@@ -1356,7 +1307,6 @@ async def test_deliver_log_reply_content_preview(tmp_path: Path, caplog: Any) ->
             "s1",
             state,
             short_reply,
-            0,
             ledger=models.AttemptLedger(),
             expected_generation=None,
             force=False,

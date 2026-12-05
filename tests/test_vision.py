@@ -408,11 +408,6 @@ def test_vision_service_snapshots_before_background_freeze(tmp_path: Path) -> No
             self.captured.append((umo, active_at, images))
             return images
 
-    class Gate:
-        @staticmethod
-        def is_current(umo: str, generation: int) -> bool:
-            return umo == "qq:GroupMessage:1" and generation == 7
-
     settings = SimpleNamespace(
         vision_enabled=True,
         vision_timeout_sec=10,
@@ -421,7 +416,13 @@ def test_vision_service_snapshots_before_background_freeze(tmp_path: Path) -> No
         vision_max_images=2,
     )
     coordinator = Coordinator()
-    background: list[object] = []
+    background: list[asyncio.Task] = []
+
+    def track(coro):
+        task = asyncio.create_task(coro)
+        background.append(task)
+        return task
+
     service = runtime.VisionService(
         settings=settings,
         bridge=object(),
@@ -429,9 +430,9 @@ def test_vision_service_snapshots_before_background_freeze(tmp_path: Path) -> No
         source_cache_dir=tmp_path / "image_cache",
         data_root=tmp_path,
         coordinator=coordinator,
-        gate=Gate(),
         is_stopping=lambda: False,
-        track_background_task=background.append,
+        track_background_task=track,
+        quarantine_task=lambda _task, _reason: None,
     )
     parser = service.get_image_parser()
     assert parser is not None
@@ -444,23 +445,27 @@ def test_vision_service_snapshots_before_background_freeze(tmp_path: Path) -> No
 
     async def prepare(images: list[object]) -> list[bool]:
         assert snapshots == [[image_info]]
+        await release.wait()
         return [True]
 
     parser.snapshot_local_sources = snapshot
     parser.prepare_batch = prepare
 
     async def scenario() -> None:
+        nonlocal release
+        release = asyncio.Event()
         await service.capture(
             "qq:GroupMessage:1",
-            generation=7,
             active_at=123.0,
             images=[image_info],
         )
         assert snapshots == [[image_info]]
         assert coordinator.captured == []
         assert len(background) == 1
+        release.set()
         await background.pop()
 
+    release = None
     asyncio.run(scenario())
     assert coordinator.captured == [("qq:GroupMessage:1", 123.0, [image_info])]
 
@@ -1701,7 +1706,6 @@ async def test_vision_service_build_context_attaches_image_descriptions() -> Non
     coordinator = SimpleNamespace(
         images_for=lambda *args, **kwargs: inspected.update(kwargs) or [first, second]
     )
-    gate = SimpleNamespace(is_current=lambda *args: True)
 
     async def parse_batch(images, **kwargs):
         inspected["images"] = list(images)
@@ -1715,9 +1719,9 @@ async def test_vision_service_build_context_attaches_image_descriptions() -> Non
         source_cache_dir=Path("/tmp"),
         data_root=Path("/tmp"),
         coordinator=coordinator,
-        gate=gate,
         is_stopping=lambda: False,
         track_background_task=lambda coro: coro.close(),
+        quarantine_task=lambda _task, _reason: None,
     )
     parser = SimpleNamespace(parse_batch=parse_batch)
     resolver_args: list[tuple] = []
@@ -1762,9 +1766,9 @@ async def test_build_context_returns_empty_without_vision_or_parser() -> None:
         source_cache_dir=Path("/tmp"),
         data_root=Path("/tmp"),
         coordinator=coordinator,
-        gate=SimpleNamespace(is_current=lambda *args: True),
         is_stopping=lambda: False,
         track_background_task=lambda coro: coro.close(),
+        quarantine_task=lambda _task, _reason: None,
     )
     service.get_image_parser = lambda *args: None
 
@@ -1790,14 +1794,14 @@ async def test_freeze_images_logs_accepted_count(caplog: object) -> None:
         source_cache_dir=Path("/tmp"),
         data_root=Path("/tmp"),
         coordinator=coordinator,
-        gate=SimpleNamespace(is_current=lambda *args: True),
         is_stopping=lambda: False,
         track_background_task=lambda coro: coro.close(),
+        quarantine_task=lambda _task, _reason: None,
     )
     service.get_image_parser = lambda *args: parser
 
     with capture_logs(caplog, vr.logger, logging.DEBUG):
-        await service._freeze_images("u1", generation=1, active_at=1.0, images=[img_a, img_b])
+        await service._freeze_images("u1", active_at=1.0, images=[img_a, img_b])
 
     messages = [record.getMessage() for record in caplog.records]
     assert any("captured 1/2 images" in message for message in messages)
@@ -1820,14 +1824,14 @@ async def test_freeze_images_warns_when_no_image_survives(caplog: object) -> Non
         source_cache_dir=Path("/tmp"),
         data_root=Path("/tmp"),
         coordinator=SimpleNamespace(),
-        gate=SimpleNamespace(is_current=lambda *args: True),
         is_stopping=lambda: False,
         track_background_task=lambda coro: coro.close(),
+        quarantine_task=lambda _task, _reason: None,
     )
     service.get_image_parser = lambda *args: parser
 
     with capture_logs(caplog, vr.logger, logging.DEBUG):
-        await service._freeze_images("u1", generation=1, active_at=1.0, images=[img, img])
+        await service._freeze_images("u1", active_at=1.0, images=[img, img])
 
     messages = [record.getMessage() for record in caplog.records]
     # 级别一并断言：降成 debug 会让这条信号在默认日志级别下消失，只比文本抓不到。
@@ -3656,9 +3660,9 @@ def _freeze_service(vr, *, settings, parser, coordinator):
         source_cache_dir=Path("/tmp"),
         data_root=Path("/tmp"),
         coordinator=coordinator,
-        gate=SimpleNamespace(is_current=lambda *args: True),
         is_stopping=lambda: False,
         track_background_task=lambda coro: coro.close(),
+        quarantine_task=lambda _task, _reason: None,
     )
     service.get_image_parser = lambda *args: parser
     return service
@@ -3699,7 +3703,7 @@ async def test_freeze_budget_scales_with_batch_waves() -> None:
         coordinator=coordinator,
     )
 
-    await service._freeze_images("u1", generation=1, active_at=1.0, images=images)
+    await service._freeze_images("u1", active_at=1.0, images=images)
 
     assert len(captured) == 1, "整批被旧预算误杀（已落盘的图一并丢弃）"
     assert len(captured[0]) == 5
@@ -3734,7 +3738,7 @@ async def test_freeze_timeout_keeps_already_frozen_images() -> None:
         coordinator=coordinator,
     )
 
-    await service._freeze_images("u1", generation=1, active_at=1.0, images=[frozen, pending])
+    await service._freeze_images("u1", active_at=1.0, images=[frozen, pending])
 
     assert len(captured) == 1
     assert captured[0] == [frozen]

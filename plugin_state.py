@@ -295,6 +295,7 @@ async def apply_enabled_topology(
     *,
     enabled: bool,
     cleared_events: dict[str, tuple[Any, float, int]] | None = None,
+    cleared_images: dict[str, tuple[Any, int]] | None = None,
 ) -> None:
     """enabled 切换后的任务拓扑单源：开则起巡检与图片清理，关则停。
 
@@ -315,11 +316,23 @@ async def apply_enabled_topology(
             if cleared_events is not None
             else {}
         )
+        images = plugin._coordinator.snapshot_images() if cleared_images is not None else {}
+        # 同次白名单移除留下的有效快照也跟随本次停用推进代次。
+        for umo, (event, active_at, generation) in (cleared_events or {}).items():
+            if plugin._gate.is_current(umo, generation):
+                events.setdefault(umo, (event, active_at))
+        for umo, (values, generation) in (cleared_images or {}).items():
+            if plugin._gate.is_current(umo, generation):
+                images.setdefault(umo, values)
         plugin._cancel_delay_tasks()
         if cleared_events is not None:
             for umo, (event, active_at) in events.items():
                 if umo not in plugin._last_events:
                     cleared_events[umo] = (event, active_at, plugin._gate.current(umo))
+        if cleared_images is not None:
+            for umo, values in images.items():
+                if umo not in plugin._recent_image_events:
+                    cleared_images[umo] = (values, plugin._gate.current(umo))
         await plugin._scheduler.stop_patrol()
 
 

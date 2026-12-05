@@ -31,6 +31,7 @@ from .models import (
     PROACTIVE_ALLOWED_TOOL_IDS,
     AttemptLedger,
     ImageContextCallback,
+    ImageSourcesCallback,
     LocalGateCallback,
     SessionState,
     Settings,
@@ -83,8 +84,9 @@ _ENVELOPE_TAG = "recent_chat"
 # 引号属性值里允许尖括号：``</recent_chat foo="<">`` 若匹配不到就会原样穿过
 # 中和，而它本身是结构完整的闭合标签——模型据此把其后内容划到信封之外，
 # 正是本函数要堵的逃逸：工具边界必须在 runner 内部生效，外层改写挡不住。
+# 属性字符与引号分支互斥，使用占有量词避免残缺标签在长空白上反复回溯。
 _ENVELOPE_TAG_RE = re.compile(
-    rf"<\s*/?\s*{_ENVELOPE_TAG}(?:\s+(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?/?\s*>",
+    rf"<\s*+/?\s*+{_ENVELOPE_TAG}(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*+)?/?\s*+>",
     re.IGNORECASE,
 )
 
@@ -164,6 +166,7 @@ class _GenerateRun:
         "inherit_tools",
         "preserve_tool_schema",
         "prompt",
+        "image_urls",
         "expected_generation",
         "force",
         "ledger",
@@ -189,6 +192,7 @@ class _GenerateRun:
         inherit_tools: bool,
         preserve_tool_schema: bool,
         prompt: str,
+        image_urls: list[str],
         expected_generation: int | None,
         force: bool,
         ledger: AttemptLedger,
@@ -200,6 +204,7 @@ class _GenerateRun:
         self.inherit_tools = inherit_tools
         self.preserve_tool_schema = preserve_tool_schema
         self.prompt = prompt
+        self.image_urls = image_urls
         self.expected_generation = expected_generation
         # 阶段耗时：超时日志靠它区分「卡在宿主装配」还是「卡在模型/工具循环」。
         self.started_at = time.monotonic()
@@ -269,20 +274,9 @@ class GenerationRunner:
         def quarantine(task: asyncio.Task[Any], reason: str) -> None:
             if task.done():
                 return
-            # 先回调再谈隔离登记：``on_quarantine`` 置 run.quarantined=True，
-            # _cleanup_generation_state 靠它决定是否保留 send tracker。把两者
-            # 绑在一起会让"没有注入隔离表"（构造默认值）退化成 fail-open——
-            # 存活 agent 的工具直发变成裸发，绕过预算与代次闸门。
+            # 隔离后的 Agent 仍可能调用工具，保留其发送闸门。
             if on_quarantine is not None:
                 on_quarantine()
-            if self._quarantine_task is None:
-                # 任务吞掉取消又没被隔离登记是一条零日志的泄漏路径。
-                logger.warning(
-                    "[%s] agent task ignored cancellation and is unregistered: %s",
-                    PLUGIN_ID,
-                    reason,
-                )
-                return
             self._quarantine_task(task, reason)
 
         def grace_deadline() -> float:
@@ -367,11 +361,11 @@ class GenerationRunner:
         call_hook: Callable[[Any, Any, Any], Awaitable[bool]],
         grace_stop_sec: Callable[[], float],
         background_tasks: set[asyncio.Task[Any]],
-        discard_background: Callable[[asyncio.Task[Any]], None],
         build_image_context: ImageContextCallback,
+        get_image_urls: ImageSourcesCallback,
         last_events: dict[str, Any],
-        is_stopping: Callable[[], bool] | None = None,
-        quarantine_task: Callable[[asyncio.Task[Any], str], None] | None = None,
+        is_stopping: Callable[[], bool],
+        quarantine_task: Callable[[asyncio.Task[Any], str], None],
     ) -> None:
         self.settings = settings
         self._context = context
@@ -381,10 +375,10 @@ class GenerationRunner:
         self._call_hook = call_hook
         self._grace_stop_sec = grace_stop_sec
         self._background_tasks = background_tasks
-        self._discard_background = discard_background
         self._build_image_context = build_image_context
+        self._get_image_urls = get_image_urls
         self._last_events = last_events
-        self._is_stopping = is_stopping or (lambda: False)
+        self._is_stopping = is_stopping
         self._quarantine_task = quarantine_task
 
     async def generate(
@@ -413,8 +407,11 @@ class GenerationRunner:
         # enforce 读到不同开关值（False→True 方向会留下未清理的工具集）。
         inherit_tools = self.settings.proactive_inherit_tools
         preserve_tool_schema = inherit_tools and self.settings.proactive_preserve_tool_schema
+        active_at = state.last_active_at
+        native_vision = self.settings.vision_main_enabled and not self.settings.vision_provider_id
         try:
             context_text = await self.build_context_text(umo, state)
+            image_urls = await self._get_image_urls(umo, before=active_at) if native_vision else []
             prompt = build_proactive_prompt(
                 self.settings.reply_length_mode,
                 context_text,
@@ -439,6 +436,7 @@ class GenerationRunner:
             inherit_tools=inherit_tools,
             preserve_tool_schema=preserve_tool_schema,
             prompt=prompt,
+            image_urls=image_urls,
             expected_generation=expected_generation,
             force=force,
             ledger=ledger,
@@ -588,7 +586,7 @@ class GenerationRunner:
         inherit_tools = run.inherit_tools
         req = self._runtime().new_provider_request()
         req.prompt = run.prompt
-        req.image_urls = []
+        req.image_urls = run.image_urls
         req.audio_urls = []
         req.func_tool = self._runtime().new_tool_set()
         req.session_id = raw_umo(last_event) or run.umo
@@ -675,11 +673,11 @@ class GenerationRunner:
         self._background_tasks.add(run_task)
         # 取结果先于丢弃：以异常收尾时不读结果会让 asyncio 投一条无归属的
         # "Task exception was never retrieved"；回调按注册顺序执行，
-        # 本回调在 _discard_background 之前跑。
+        # 先取回任务结果，再移出后台任务集合。
         run_task.add_done_callback(consume_task_result)
         # 清理随实际任务结束执行，超时后仍在收尾的任务继续持有自己的临时媒体。
         run_task.add_done_callback(lambda _done: run.last_event.cleanup_temporary_local_files())
-        run_task.add_done_callback(self._discard_background)
+        run_task.add_done_callback(self._background_tasks.discard)
 
         def mark_quarantined() -> None:
             run.quarantined = True
@@ -1079,6 +1077,8 @@ class GenerationRunner:
                 marker=CONTEXT_CAP_MARKER,
                 last_line_prefix=format_message_records([replace(records[-1], text="")], limit=1),
             )
+        if not self.settings.vision_main_enabled or not self.settings.vision_provider_id:
+            return context_text
         # 识图是唯一没有内部兜底的外部读数（provider 超时/网络/额度都会抛），异常冒到
         # generate 的 except 就是整轮空回复；降级成「无识图上下文照常生成」。
         try:

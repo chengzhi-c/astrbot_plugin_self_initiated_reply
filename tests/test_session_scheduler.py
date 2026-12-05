@@ -60,6 +60,7 @@ def _make_scheduler(tmp_path: Path, config: dict | None = None):
         recent_image_events=recent_image_events,
         gate=gate,
         cancel_delay=lambda umo, force: None,
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda umo: None,
     )
 
@@ -87,6 +88,7 @@ def _make_scheduler(tmp_path: Path, config: dict | None = None):
         delay_tasks=delay_tasks,
         running_check_tasks=running_check_tasks,
         background_tasks=background_tasks,
+        quarantine_task=lambda task, _reason: background_tasks.add(task),
     )
     return scheduler_mod, models, scheduler, state_map, checks
 
@@ -1135,6 +1137,7 @@ def _coordinator_for(scheduler) -> Any:
         recent_image_events=scheduler._recent_image_events,
         gate=scheduler._gate,
         cancel_delay=lambda umo, force: scheduler.cancel_delay(umo, force=force),
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda umo: None,
     )
 
@@ -1232,3 +1235,33 @@ def test_event_cap_is_enforced_inside_cleanup_interval(tmp_path: Path) -> None:
     assert len(scheduler._last_events) <= models.MAX_CACHED_EVENTS, (
         "节流窗口内事件缓存超过硬上限：上限段被间隔早退挡在门外"
     )
+
+
+def test_leak_warning_session_threshold(tmp_path: Path, caplog) -> None:
+    scheduler_mod, models, scheduler, _, _ = _make_scheduler(tmp_path)
+    for i in range(models.LEAK_WARN_SESSION_THRESHOLD):
+        scheduler._gate.advance(f"s{i}")
+    scheduler._last_cleanup = 0.0
+    with capture_logs(caplog, scheduler_mod.logger, logging.WARNING):
+        scheduler.cleanup_events_if_needed()
+    assert any("session generation table above threshold" in r.message for r in caplog.records)
+
+
+async def test_leak_warning_no_repeat_until_recovered(tmp_path: Path, caplog) -> None:
+    scheduler_mod, models, scheduler, _, _ = _make_scheduler(tmp_path)
+    tasks = [asyncio.create_task(asyncio.sleep(0)) for _ in range(models.LEAK_WARN_TASK_THRESHOLD)]
+    await asyncio.gather(*tasks)
+    with capture_logs(caplog, scheduler_mod.logger, logging.WARNING):
+        for count, expected_warnings in (
+            (0, 0),
+            (len(tasks), 1),
+            (len(tasks), 1),
+            (0, 1),
+            (len(tasks), 2),
+        ):
+            scheduler._delay_tasks.clear()
+            scheduler._delay_tasks.update({f"s{i}": task for i, task in enumerate(tasks[:count])})
+            scheduler._last_cleanup = 0.0
+            scheduler.cleanup_events_if_needed()
+            warnings = [r for r in caplog.records if "task count above threshold" in r.message]
+            assert len(warnings) == expected_warnings

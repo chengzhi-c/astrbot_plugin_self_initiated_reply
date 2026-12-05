@@ -10,7 +10,7 @@
 
 <p align="center">
   让 AstrBot 在白名单会话中主动接话的插件。<br>
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.5.9-4a5580">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.6.0-4a5580">
   <img alt="AstrBot 插件" src="https://img.shields.io/badge/AstrBot-插件-7b86ab">
 </p>
 
@@ -60,7 +60,8 @@
 
 开启「允许继承插件工具」后会放行宿主与插件工具，但 Shell / Python 代码执行、浏览器与电脑操作、定时任务、文件提取、知识库代理等宿主危险能力仍被移除。
 
-继承的后台工具在本轮内等待完成，共用主动回复的超时、取消和发送预算。
+继承的后台工具在本轮内等待完成，受主动回复的超时和取消控制。
+事件发送与主 Agent 的 Context 发送共用发送预算；第三方工具持有的原插件 Context 和平台 API 由对应插件管理。
 
 启用 `proactive_preserve_tool_schema` 后，主动回复沿用普通回复的工具 schema；请求中已有的危险工具定义会保留，但调用会被拒绝。普通回复启用定时任务工具时，主动回复也会保留其定义并拒绝调用。只有提示词与工具 schema 前缀一致且模型命中缓存时才会节省输入费用。
 
@@ -71,9 +72,10 @@
 默认关闭。开启后，可感知对话中近期发送的图片：
 
 - **独立开关**：支持分别控制判断模型与主模型的识图功能。
-- **识图 Provider**：判断阶段的识图跟随判断模型本身，可以单独指定更便宜的识图模型；主阶段识图走「识图模型」设置。
+- **主模型识图**：识图 Provider 留空时，将最近聊天和缓存原图一起交给主动回复主模型；指定独立识图 Provider 时，先生成图片描述再用于回复。
+- **判断模型识图**：开启后使用图片描述辅助判断，默认跟随判断模型，也可单独指定识图 Provider。
 - **表情包跳过**：默认关闭。开启后跳过平台标记为表情包的图片。
-- **本地缓存**：相同图片在有效期内复用解析结果。
+- **本地缓存**：收到图片时保存副本，回复前等待本轮图片准备完成；按图片有效时间和数量上限选取，独立识图复用描述缓存。
 
 ---
 
@@ -105,9 +107,9 @@ AstrBot 4.30.3 的上下文压缩、工具超时、时区等设置沿用宿主�
 | 判断模型 Provider `judge_provider_id` | 留空或轻量模型 | 留空时跟随会话模型 |
 | 生成时限 `generation_timeout_sec` | `300` 秒（默认 `300`，上限 `600`） | 宿主装配、请求钩子与模型生成共用的等待上限。按候选链各模型的请求超时与尝试次数估算，宿主的重试间隔会再延长等待 |
 | 判断温度 `decision_temperature` | `0.1-0.4`（默认 `0.2`） | 越低越稳定 |
-| 判断提示词 `decision_prompt_template` | 默认模板 | 支持 `{latest_message}`、`{recent_messages}`、`{session}`、`{bot_aliases}` 等变量 |
+| 判断提示词 `decision_prompt_template` | 默认模板 | 支持 `{latest_message}`、`{recent_messages}`、`{session}`、`{bot_aliases}` 等变量；末条为机器人消息时标注 `Bot:` |
 | 判断模型超时 `decision_timeout_sec` | `10-60` 秒（默认 `20`） | 模型解析、历史读取和判断模型调用各自的等待上限。历史超时使用本地记录，解析或判断超时则跳过本轮 |
-| 最少上下文消息数 `decision_history_min_messages` | `5-10` 条（默认 `5`） | 本地文本记录少于此数时读宿主会话历史补齐。判断提示词至少取最近 8 条，0 表示只用本插件缓存 |
+| 最少上下文消息数 `decision_history_min_messages` | `0-50` 条（默认 `5`） | 本地文本记录少于此数时读宿主会话历史补齐。判断提示词至少取最近 8 条，0 表示只用本插件缓存 |
 | 最小静默秒数 `min_silence_sec` | `45-120` 秒（默认 `45`） | 0 表示不要求静默。开启普通回复优先时，从最后用户消息与普通回复结束中的较晚时间计时 |
 | 消息后延迟 `message_delay_sec` | `30-120` 秒（默认 `60`） | 从用户消息到达时计算，与最小静默同时满足后检查 |
 | 冷却秒数 `cooldown_sec` | `300-900` 秒（默认 `900`） | 0 表示不限制 |
@@ -181,9 +183,9 @@ AstrBot 4.30.3 的上下文压缩、工具超时、时区等设置沿用宿主�
 - `plugin_data/<插件名>/state.json`：明文保存最近 `recent_message_limit` 条消息原文、群昵称、机器人自己发出的回复，单条按原文存，滚动覆盖。
 - `plugin_data/<插件名>/ui_prefs.json`：设置页主题、压暗与粗体偏好。
 - `data/config/<插件名>_config.json`：插件配置，含白名单、忽略发送者 ID、自定义提示词和模型标识等。
-- `plugin_data/<插件名>/image_cache/`：开启识图后群友图片的原文件，按 `vision_image_age_sec` 清理；识别时图片会发给识图模型。
+- `plugin_data/<插件名>/image_cache/`：开启识图后群友图片的原文件，按 `vision_image_age_sec` 清理；图片会发给主动回复主模型或配置的独立识图模型。
 - 日志：默认日志包含会话标识和模型判断理由；开启 `log_reply_content` 后，发送成功的 DEBUG 日志还会带回复正文前 80 字符。文件读写错误日志也可能包含本机路径。
-- 工具继承：主动运行通过 Context 发送消息时仅允许当前会话。第三方工具自身的网络和外部服务操作仍由对应插件管理。
+- 工具继承：主 Agent 的 Context 副本只允许向当前会话发送，发送次数与事件发送合并计算。第三方工具通过原插件 Context、平台 API 或外部服务发送时，由对应插件管理权限和次数。
 - 删除顺序：先停用插件或重启宿主，再删 `plugin_data/<插件名>/` 与 `data/config/<插件名>_config.json`。
 - `state.json.corrupt-*`、`state.json.unreadable-*`、`state.json.unmigrated-*` 与 `<插件名>_config.json.corrupt-*` 备份也可能含这些数据。
 - 运行中落盘会重建状态、偏好文件与目录。
@@ -197,7 +199,7 @@ An AstrBot plugin that enables your bot to naturally join conversations in white
 - **Silence Detection**: Waits for active chat to pause before evaluating.
 - **Two-Stage Architecture**: A lightweight judge model evaluates whether to respond, and the main AstrBot agent generates the reply.
 - **Restricted Tools**: No tools are available during proactive replies by default; enabling plugin-tool inheritance exposes host and plugin tools while shell/Python, browser, cron, file and KB capabilities stay disabled.
-- **Optional Vision**: Reads recent images when enabled, with caption caching and an opt-in sticker skip.
+- **Optional Vision**: Sends cached images directly to the main reply model, or uses captions from an explicitly selected vision provider, with an opt-in sticker skip.
 - **Web Settings Page**: Built-in Light and Dark themes for managing whitelist, cooldowns, and judge prompts.
 
 Commands: `/selfreply` · `status` · `add` · `remove` · `list` · `check [text]` · `on` · `off` · `debug`

@@ -60,7 +60,7 @@ def record_direct_reply(
     ):
         return
     state = plugin.sessions.get(whitelist_storage_key(event_umo(event)))
-    if state is None or id(event) not in state.pending_direct_replies:
+    if state is None or event not in state.pending_direct_replies:
         return
     result = event.get_result()
     if before_send:
@@ -68,7 +68,7 @@ def record_direct_reply(
         event.set_extra(DIRECT_REPLY_TEXT_KEY, result.get_plain_text().strip() if result else "")
         event.set_extra(_DIRECT_REPLY_SENDS_KEY, [])
         return
-    original_text = event.get_extra().pop(DIRECT_REPLY_TEXT_KEY, "")
+    original_text = event.get_extra(DIRECT_REPLY_TEXT_KEY, "")
     texts = list(event.get_extra("_send_message_to_user_current_session_plain_texts", []))
     streaming_finished = result is not None and (
         result.result_content_type == ResultContentType.STREAMING_FINISH
@@ -81,7 +81,7 @@ def record_direct_reply(
         texts.append(original_text)
     if streaming_finished and event._has_send_oper:
         texts.append(original_text or result.get_plain_text().strip())
-    recorded = state.pending_direct_replies[id(event)]
+    recorded = state.pending_direct_replies[event]
     for text in texts:
         if text and text not in recorded:
             state.recent.append(
@@ -104,8 +104,7 @@ def _track_direct_reply(
     # 宿主在同一任务内执行消息管线；任务结束同时覆盖流式、失败和取消出口。
     task = asyncio.current_task()
     assert task is not None
-    event_id = id(event)
-    state.pending_direct_replies[event_id] = set()
+    state.pending_direct_replies[event] = set()
     event.set_extra(_DIRECT_REPLY_SENDS_KEY, [])
     original_send = event.send
     had_instance_send = "send" in event.__dict__
@@ -127,6 +126,7 @@ def _track_direct_reply(
                     comp.text for comp in message.chain if isinstance(comp, Record) and comp.text
                 ).strip()
             )
+            record_direct_reply(plugin, event)
         return result
 
     event.send = tracked_send
@@ -142,7 +142,7 @@ def _track_direct_reply(
             or not plugin.runtime_enabled
             or plugin.sessions.get(whitelist_storage_key(umo)) is not state
         ):
-            state.pending_direct_replies.pop(event_id)
+            state.pending_direct_replies.pop(event)
             event.get_extra().pop(_DIRECT_REPLY_SENDS_KEY, None)
             event.get_extra().pop(DIRECT_REPLY_TEXT_KEY, None)
             return
@@ -150,7 +150,7 @@ def _track_direct_reply(
         record_direct_reply(plugin, event)
         event.get_extra().pop(_DIRECT_REPLY_SENDS_KEY, None)
         event.get_extra().pop(DIRECT_REPLY_TEXT_KEY, None)
-        state.pending_direct_replies.pop(event_id)
+        state.pending_direct_replies.pop(event)
         state.last_direct_reply_at = now_ts()
         generation = (
             plugin._gate.advance(umo)
@@ -252,8 +252,12 @@ def _record_message(
         generation = plugin._gate.advance(umo)
     else:
         generation = plugin._gate.current(umo)
+    state = plugin._state_for(umo)
+    # 补发可能直接走宿主 Context；先记已发送内容，再放入此刻到达的用户消息。
+    for pending_event in state.pending_direct_replies:
+        record_direct_reply(plugin, pending_event)
     active_at = append_recent_user_message(
-        plugin._state_for(umo),
+        state,
         event,
         clean_text=clean_text,
     )
@@ -266,7 +270,6 @@ async def _capture_images(
     event: AstrMessageEvent,
     *,
     umo: str,
-    generation: int,
     active_at: float,
 ) -> None:
     images = ImageExtractor.extract_images(
@@ -282,7 +285,6 @@ async def _capture_images(
         return
     await plugin._vision.capture(
         umo,
-        generation=generation,
         active_at=active_at,
         images=images,
     )
@@ -332,7 +334,6 @@ async def handle_incoming_message(
                 plugin,
                 event,
                 umo=umo,
-                generation=generation,
                 active_at=active_at,
             )
         except Exception as exc:

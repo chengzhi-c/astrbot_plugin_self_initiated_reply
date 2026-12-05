@@ -99,9 +99,11 @@ async def test_generation_prompt_keeps_one_line_per_recent_message() -> None:
         call_hook=lambda *args: None,
         grace_stop_sec=lambda: 0.2,
         background_tasks=set(),
-        discard_background=lambda task: None,
         build_image_context=_no_image_context,
+        get_image_urls=None,
         last_events={},
+        quarantine_task=lambda _task, _reason: None,
+        is_stopping=lambda: False,
     )
     state = _state(
         models,

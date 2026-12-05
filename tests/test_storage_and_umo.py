@@ -717,7 +717,8 @@ def test_dedupe_only_merges_the_same_message() -> None:
     ]
 
 
-def test_history_window_keeps_the_newest_record_even_when_it_repeats() -> None:
+@pytest.mark.parametrize("local_texts", [("1",), ("h", "1")])
+def test_history_window_keeps_the_newest_record_even_when_it_repeats(local_texts) -> None:
     """最新重复短句保留在窗口末尾。"""
     import asyncio
 
@@ -734,7 +735,7 @@ def test_history_window_keeps_the_newest_record_even_when_it_repeats() -> None:
     text = asyncio.run(
         utils.build_history_text(
             umo="g:user:a",
-            local_records=[rec("h"), rec("1")],  # 最新一条与宿主首条重复
+            local_records=[rec(text) for text in local_texts],
             read_history=read_history,
             limit=8,
             min_text_records=5,
@@ -742,8 +743,7 @@ def test_history_window_keeps_the_newest_record_even_when_it_repeats() -> None:
     )
 
     lines = text.splitlines()
-    assert lines[-1] == "u: 1", f"最新一条被尾部截断丢了：{text}"
-    assert "u: h" in lines, f"次新一条也丢了：{text}"
+    assert lines[-len(local_texts) :] == [f"u: {item}" for item in local_texts]
     assert len(lines) == 8, f"窗口条数不是 limit：{len(lines)}"
 
 
@@ -793,6 +793,58 @@ def test_history_overlap_preserves_host_answers_between_local_questions() -> Non
         )
     )
     assert text.splitlines() == ["小明: Q1", "Bot: A1", "小明: Q2", "Bot: A2"]
+
+
+@pytest.mark.parametrize(
+    "answer,overlap",
+    [
+        ("先启动 Steam\n再打开游戏", True),
+        ("先启动 Steam。再打开游戏。", True),
+        ("先启动 Steam。再打开游戏。如果报错就验证文件。", False),
+    ],
+)
+@pytest.mark.parametrize("interleave", [False, True])
+def test_history_backfill_keeps_segmented_reply_after_the_local_question(
+    answer, overlap, interleave
+) -> None:
+    import asyncio
+
+    models, utils, _ = _load_modules()
+    host = [
+        models.MessageRecord("user", "用户", "看看原图", 0.0),
+        models.MessageRecord("assistant", "Bot", answer, 0.0),
+    ]
+    local = [
+        models.MessageRecord(role, "小明", text, index + 1.0)
+        for index, (role, text) in enumerate(
+            [
+                ("user", "[图片]"),
+                ("user", "这咋办"),
+                ("assistant", "先启动 Steam"),
+                ("assistant", "再打开游戏"),
+            ]
+        )
+    ]
+    if interleave:
+        local.insert(3, models.MessageRecord("user", "小明", "我已经启动了", 3.5))
+
+    async def read_history(umo, *, limit):
+        return host
+
+    text = asyncio.run(
+        utils.build_history_text(
+            umo="g:user:a",
+            local_records=local,
+            read_history=read_history,
+            limit=8,
+            min_text_records=8,
+        )
+    )
+    expected = ["用户: 看看原图"] + ([] if overlap else [f"Bot: {answer}"])
+    expected.extend(["小明: [图片]", "小明: 这咋办", "Bot: 先启动 Steam"])
+    if interleave:
+        expected.append("小明: 我已经启动了")
+    assert text.splitlines() == [*expected, "Bot: 再打开游戏"]
 
 
 def test_dedupe_normalizes_whitespace_and_drops_blank() -> None:
@@ -1108,14 +1160,6 @@ def test_write_json_atomic_drops_abandoned_retry(tmp_path: Path, monkeypatch) ->
     assert json.loads(path.read_text(encoding="utf-8")) == {"owner": "new"}
     assert written is False
     assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_load_sessions_non_dict_sessions(tmp_path: Path) -> None:
-    """sessions 非 dict：归一为空表而非半加载。"""
-    storage = _storage_module()
-    path = tmp_path / "state.json"
-    path.write_text(json.dumps({"version": storage.STATE_VERSION, "sessions": "bad"}), "utf-8")
-    assert storage.load_sessions(path, set(), 5) == {}
 
 
 def test_non_dict_sessions_is_backed_up_and_logged(tmp_path: Path, caplog: object) -> None:

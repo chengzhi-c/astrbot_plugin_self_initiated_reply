@@ -50,6 +50,7 @@ def _make_coordinator():
         recent_image_events=images,
         gate=gate,
         cancel_delay=lambda umo, force: cancelled.append((umo, force)),
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda umo: notified.append(umo),
     )
     return (
@@ -243,6 +244,7 @@ def test_in_memory_image_index_enforces_session_and_global_byte_budgets() -> Non
         recent_image_events=images,
         gate=SimpleNamespace(advance=lambda _umo: 1),
         cancel_delay=lambda _umo, _force: None,
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda _umo: None,
         max_image_memory_bytes=5,
         max_session_image_memory_bytes=4,
@@ -274,6 +276,7 @@ def test_image_budget_recomputes_global_bytes_after_session_eviction() -> None:
         recent_image_events=images,
         gate=SimpleNamespace(advance=lambda _umo: 1),
         cancel_delay=lambda _umo, _force: None,
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda _umo: None,
         max_image_memory_bytes=20,
         max_session_image_memory_bytes=10,
@@ -299,6 +302,7 @@ def _budget_coordinator(module, *, global_bytes: int, session_bytes: int):
         recent_image_events=images,
         gate=SimpleNamespace(advance=lambda _umo: 1),
         cancel_delay=lambda _umo, _force: None,
+        cancel_captures=lambda _umo: None,
         notify_silence=lambda _umo: None,
         max_image_memory_bytes=global_bytes,
         max_session_image_memory_bytes=session_bytes,

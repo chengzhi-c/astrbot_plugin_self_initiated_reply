@@ -210,7 +210,7 @@ const PROVIDER_CONTROLS = [
 		select: $("visionProviderSelect"),
 		input: $("visionProviderInput"),
 		button: $("visionProviderManualBtn"),
-		placeholder: "使用当前会话模型",
+		placeholder: "跟随主模型（原图直传）",
 	},
 	{
 		name: "visionJudge",

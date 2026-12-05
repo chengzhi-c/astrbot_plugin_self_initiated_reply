@@ -55,6 +55,7 @@ class SessionCoordinator:
         recent_image_events: dict[str, Any],
         gate: SessionGate,
         cancel_delay: Callable[[str, bool], None],
+        cancel_captures: Callable[[str], None],
         notify_silence: Callable[[str], None],
         max_image_memory_bytes: int = MAX_IMAGE_MEMORY_BYTES,
         max_session_image_memory_bytes: int = MAX_SESSION_IMAGE_MEMORY_BYTES,
@@ -64,6 +65,7 @@ class SessionCoordinator:
         self._images = recent_image_events
         self._gate = gate
         self._cancel_delay = cancel_delay
+        self._cancel_captures = cancel_captures
         self._notify_silence = notify_silence
         self._max_image_memory_bytes = max_image_memory_bytes
         self._max_session_image_memory_bytes = max_session_image_memory_bytes
@@ -236,6 +238,7 @@ class SessionCoordinator:
 
     def clear_session(self, umo: str) -> None:
         """清理会话全部协作资源，供失效、移除和终止路径使用。"""
+        self._cancel_captures(umo)
         self.clear_event(umo)
         self._images.pop(umo, None)
         self._total_bytes -= self._session_bytes.pop(umo, 0)

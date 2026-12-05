@@ -272,18 +272,19 @@ class ImageExtractor:
                     and _is_absolute_local_source(normalized_local_source)
                 )
                 raw_file = normalized_file
-                # AstrBot may normalize an Image's source to a temporary local
-                # file before this plugin runs.  Prefer it, but recover the
-                # original OneBot URL/file metadata when the normalized object
-                # no longer carries a usable source.
+                # 宿主预处理可能将 url/file/path 全部改成本地路径；保留原始远程来源。
                 if raw_component is not None:
-                    raw_url = raw_url or _component_value(raw_component, "url")
-                    raw_file = raw_file or _component_value(
-                        raw_component,
-                        "file",
-                        "path",
-                        "local_path",
+                    original_url = _component_value(raw_component, "url")
+                    original_file = _component_value(raw_component, "file", "path", "local_path")
+                    raw_url = next(
+                        (
+                            source
+                            for source in (raw_url, original_url, original_file)
+                            if url_scheme(source) in HTTP_SCHEMES
+                        ),
+                        raw_url or original_url,
                     )
+                    raw_file = raw_file or original_file
                 # scheme 判定统一走 _support.url_scheme：畸形值（`http://[::1/x`
                 # 让 urlparse 抛 ValueError）按「无 scheme」处理，单组件的坏值
                 # 不得中断整条消息的图片提取。

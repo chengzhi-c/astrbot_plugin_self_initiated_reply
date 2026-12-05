@@ -25,7 +25,8 @@ path = "models.py"
 pattern = "PLUGIN_VERSION = ['\"](?P<version>[^'\"]+)['\"]"
 
 [tool.hatch.build.targets.wheel]
-packages = ["."]
+only-include = ["."]
+sources = { "." = "astrbot_plugin_self_initiated_reply" }
 artifacts = [
   "/metadata.yaml",
   "/_conf_schema.json",

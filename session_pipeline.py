@@ -95,6 +95,8 @@ class SessionPipeline:
     ) -> dict[str, Any] | str:
         """一次判断：通过返回 decision dict，早退返回跳过原因（并登记裁决）。"""
         result = await self._decision.decide(umo, state, trigger=trigger, force=force)
+        if not force and not session_whitelisted(umo, self._settings.whitelist):
+            return STALE_TASK_MESSAGE
         if isinstance(result, str):
             # 与下方 dict 分支同级：「一次判断一行 INFO」必须覆盖两个
             # 出口。只打 dict 分支时，模型明确说「不接话」这条最高频排障路径
@@ -285,7 +287,6 @@ class SessionPipeline:
                 umo,
                 state,
                 effective_reply,
-                direct_send_count,
                 ledger=ledger,
                 expected_generation=expected_generation,
                 force=force,
