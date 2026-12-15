@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
 
 PLUGIN_ID = "astrbot_plugin_self_initiated_reply"
-PLUGIN_VERSION = "1.6.0"
+PLUGIN_VERSION = "1.6.1"
 COMMAND_HANDLED_KEY = f"{PLUGIN_ID}:command_handled"
 DIRECT_REPLY_TEXT_KEY = f"{PLUGIN_ID}:direct_reply_text"
 STATE_VERSION = 4
@@ -106,9 +106,9 @@ STOPPING_REPLY_TEXT = "插件正在停止，放弃回复。"
 # 泄漏告警阈值：任务表每会话至多 1-2 个常驻条目，代次表 ≤ 白名单上限（1000）。
 LEAK_WARN_TASK_THRESHOLD = 100
 LEAK_WARN_SESSION_THRESHOLD = 1500
-# 判断上下文默认补历史阈值；读取条数另由 DECISION_HISTORY_FLOOR 决定。
-MIN_RECENT_TEXT_RECORDS = 5
+# 判断上下文读取条数下限；补读历史配置低于此值仍按 8 条读取（0 仅关闭宿主补读）。
 DECISION_HISTORY_FLOOR = 8
+MIN_RECENT_TEXT_RECORDS = DECISION_HISTORY_FLOOR
 
 # 插件运行常量
 MAX_AGENT_STEPS = 15  # 为主 Agent 生成预留步数
@@ -207,29 +207,49 @@ ADMIN_REFRESH_WINDOW_SEC = 30.0
 # 取 300s 覆盖 NTP 校正与容器间漂移；上界用 now + 偏移，避免随时间失效。
 MAX_CLOCK_SKEW_SEC = 300.0
 
-DEFAULT_DECISION_PROMPT_TEMPLATE = """会话: {session}
+DEFAULT_DECISION_CONTEXT_HEADER = (
+    """会话: {session}
+Bot名称: {bot_name}
 触发: {trigger}
-Bot昵称: {bot_aliases}
 距离最后一条可观察消息: {last_message_age_sec}s
 距离上次主动回复: {last_reply_age_sec}s
 最后一条消息: {latest_message}
 
-最近消息（优先参考最近至少 8 条当前会话历史；如果历史不足则按已有内容判断，不要只看最后一条）:
-{recent_messages}
+最近消息（优先参考最近至少 {history_limit} 条当前会话历史，8 条为下限；"""
+    """如果历史不足则按已有内容判断，不要只看最后一条）:
+{recent_messages}"""
+)
 
-任务:
-判断 Bot 现在是否适合温和地接一句。目标是自然融入群聊，不是抢答 @Bot、命令或私人对话。
+DEFAULT_DECISION_QUESTION = (
+    "判断 Bot 现在是否适合温和地接一句。目标是自然融入群聊，不是抢答 @Bot、命令或私人对话。"
+)
+# Decision API 的 instructions 是待评估命题；判断规则通过 instructions 传入，
+# state 只放聊天证据（见 build_native_decision_request）。
+DEFAULT_NATIVE_DECISION_QUESTION = "Bot 此刻应该主动发送一条简短回复。"
+DEFAULT_NATIVE_QUOTE_QUESTION = (
+    "这条主动回复应该引用最后一条消息作为回复目标"
+    "（例如在回应某个人的具体问题、对话已往下走了几句，或需要点明在接谁的话时）。"
+)
+# 部分 Decision Provider（如 System One）要求布尔问题带 true/false 说明。
+NATIVE_DECISION_REPLY_CRITERIA = {
+    "true": "此刻接一句自然、有帮助，不会打断当前对话。",
+    "false": "此刻不适合插话，保持安静更自然。",
+}
+NATIVE_DECISION_QUOTE_CRITERIA = {
+    "true": "引用最后一条消息更自然，能点明在回应谁。",
+    "false": "作为普通消息发送更自然。",
+}
 
-判断规则:
-- 默认保守克制：只在接话自然、有信息量时 should_reply=true。
-- 群友明确点名 Bot 昵称并要求接话、回复、发表情包、找图、发图时，优先判 true。
+DEFAULT_DECISION_RULES = """判断规则:
+- 默认保守克制：只在接话自然、有信息量时判断适合接话。
+- 群友明确向 Bot 提出接话、回复、发表情包、找图或发图请求时，优先判断适合接话。
   这是群友的直接邀请，除非最后一条消息本身带明显的排斥意味（明确说不要 Bot 接话、
-  辱骂、驱赶），否则不该因为"Bot 刚回复过"就拒绝。点名本身就是还要再回一次的理由。
+ 辱骂、驱赶），否则不该因为"Bot 刚回复过"就拒绝。点名本身就是还要再回一次的理由。
 - 其余可以回复的情况（满足其一即可，但必须不打扰当前对话节奏）:
   1. 群友在讨论技术/知识/工具类问题，Bot 能补充一个简短有用的信息、提醒或判断。
   2. 群聊明显冷场，最后一条是开放式提问、评价或吐槽，轻短接一句能自然续上话题。
 
-- 判断时还需考虑以下倾向 should_reply=false 的信号，但它们都是权衡项，不是硬性禁止：
+- 判断时还需考虑以下倾向不接话的信号，但它们都是权衡项，不是硬性禁止：
   - 群友间正在密集互动、互问互答、热烈讨论中，插话会显得突兀。
   - 对话明显是针对某个具体人的提问，或群友间的私人话题。
   - 最近消息只是简单附和、表情包刷屏、哈哈哈/嗯/好/草/确实/6 等无实质内容的闲聊。
@@ -238,16 +258,34 @@ Bot昵称: {bot_aliases}
   - 最后一条消息是自洽的陈述或结论，没有留下接话的自然入口。
 - 特别注意：
   - “不好说吧”“怎么说呢”“我说真的”“别说了”等普通句子不算要求 Bot 接话。
-  - 只有明确出现 Bot 昵称并要求 Bot 说话/回复/发图/发表情包，才算“点名 Bot 接话”。
+  - 只有明确要求 Bot 说话、回复、发图或发表情包，才算直接邀请 Bot 接话。
   - 对方点名要求回复时，"Bot 刚回复过""对方可能在测试"都不构成拒绝理由。
-  - 如果只是可以接但价值很低，倾向 false
-- 只适合自然的接一句，像群友随口搭话，不要强行刷存在感。
+  - 如果只是可以接但价值很低，倾向不接话。
+- 只适合自然地接一句，像群友随口搭话，不要强行刷存在感。"""
 
-输出要求:
-只输出严格 JSON，不要解释：
-{"should_reply": true/false, "reason": "一句简短理由"}"""
+DEFAULT_DECISION_PROMPT_TEMPLATE = (
+    DEFAULT_DECISION_CONTEXT_HEADER
+    + "\n\n任务:\n"
+    + DEFAULT_DECISION_QUESTION
+    + "\n\n"
+    + DEFAULT_DECISION_RULES
+    + "\n\n输出要求:\n只输出严格 JSON，不要解释：\n"
+    + '{"should_reply": true/false, "reason": "一句简短理由"}'
+)
+
+# Decision 模式下模板作为判断规则（instructions）发送，聊天证据由 state 单独传入。
+DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE = DEFAULT_DECISION_RULES
+
+# 旧版本会将整段默认模板写入配置。只替换完全匹配的默认值，保留用户的修改。
+_OLD_DECISION_PROMPT_HASHES = {
+    "71d494db297fed52bfd1e011890ca2a69f2412854d62f03a9fe4da7195647d25",  # 1.5.0
+    "948a6ab1cf1dacac0b1874d86073c28a2b86b13cdc027eb55513e877f49999d6",  # 1.6.0
+    "9810c44eeed5bbf6665c57d891f0262617ce604b36c6203e2a571d936cbbb6f2",  # 1.6.1 LLM 默认
+    "7f4449b7bc6fdaeecc5e48a1463cc84a9418e88154c880b466cdd539503b776c",  # 1.6.1 Decision 默认
+}
 
 DECISION_JSON_CONTRACT = """输出 JSON:
+只输出严格 JSON，不要解释：
 {"should_reply": true/false, "reason": "一句简短理由"}"""
 
 
@@ -555,6 +593,19 @@ class ImageContextCallback(Protocol):
     def __call__(
         self, umo: str, *, enabled: bool, provider_id: str, before: float | None = None
     ) -> Awaitable[str]: ...
+
+
+class DecisionEvaluateCallback(Protocol):
+    """Decision API 判断回调：返回 should_reply/quote 与接话概率。"""
+
+    def __call__(
+        self,
+        provider_id: str,
+        question: str,
+        state: str,
+        threshold: float,
+        quote_question: str | None,
+    ) -> Awaitable[dict[str, Any]]: ...
 
 
 class ImageSourcesCallback(Protocol):
@@ -955,10 +1006,26 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     ConfigSpec("enabled", "bool", True, audited=True, surfaces=_PANEL),
     ConfigSpec("decision_model_enabled", "bool", True, surfaces=_PANEL),
     ConfigSpec(
+        "decision_backend",
+        "enum",
+        "llm",
+        options=("llm", "decision"),
+        surfaces=_PANEL,
+    ),
+    ConfigSpec(
         "judge_provider_id",
         "str",
         "",
         special="select_provider",
+        audited=True,
+        max_len=MAX_PROVIDER_ID_LEN,
+        surfaces=_PANEL,
+    ),
+    ConfigSpec(
+        "decision_provider_id",
+        "str",
+        "",
+        special="select_provider_decision",
         audited=True,
         max_len=MAX_PROVIDER_ID_LEN,
         surfaces=_PANEL,
@@ -973,15 +1040,26 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
         reset_default=DEFAULT_DECISION_PROMPT_TEMPLATE,
         surfaces=_PANEL,
     ),
+    ConfigSpec("bot_name", "str", "", max_len=MAX_STRING_LIST_ITEM_LEN, surfaces=_PANEL),
+    ConfigSpec(
+        "bot_aliases",
+        "list",
+        [],
+        container="list",
+        max_items=MAX_BOT_ALIASES,
+        item_max_len=MAX_STRING_LIST_ITEM_LEN,
+        item_pattern=STRING_LIST_ILLEGAL_RE.pattern,
+        surfaces=_PANEL,
+    ),
     ConfigSpec("decision_temperature", "float", 0.2, 0.0, 2.0, step=0.1, surfaces=_PANEL),
+    ConfigSpec("decision_threshold", "float", 0.5, 0.0, 1.0, step=0.01, surfaces=_PANEL),
     ConfigSpec("decision_timeout_sec", "float", 20.0, 1, 300, step=1, surfaces=_PANEL),
     ConfigSpec(
         "decision_history_min_messages",
         "int",
         MIN_RECENT_TEXT_RECORDS,
-        # 下限 0 是合法语义：min_text_records=0 表示「本地有多少用多少、
-        # 不回宿主补历史」。提示词读取条数另由 DECISION_HISTORY_FLOOR 兜底，
-        # 两者是不同维度，不要把下限抬到 FLOOR。
+        # 0 表示不读宿主历史，仍参考本地最近 DECISION_HISTORY_FLOOR 条；
+        # 其余值用于向宿主补读到 max(FLOOR, 配置值)，8 条是硬下限。
         0,
         50,
         step=1,
@@ -1013,15 +1091,6 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     ),
     ConfigSpec("mention_probability", "int", 50, 0, 100, step=5, surfaces=_PANEL),
     ConfigSpec("log_reply_content", "bool", False),
-    ConfigSpec(
-        "bot_aliases",
-        "list",
-        [],
-        container="list",
-        max_items=MAX_BOT_ALIASES,
-        item_max_len=MAX_STRING_LIST_ITEM_LEN,
-        item_pattern=STRING_LIST_ILLEGAL_RE.pattern,
-    ),
     ConfigSpec(
         "ignored_sender_ids",
         "list",
@@ -1176,8 +1245,8 @@ def panel_config_specs() -> tuple[ConfigSpec, ...]:
     return tuple(spec for spec in CONFIG_SPECS if "panel" in spec.surfaces)
 
 
-# 设置页 textarea 的分隔符（pages/主动回复设置/config-form.mjs 的
-# parseWhitelist 同一表达式）：页面把「a,b」当两条展示与保存，后端 api 模式
+# 设置页列表输入的分隔符（pages/主动回复设置/config-form.mjs 的
+# parseStringList 同一表达式）：页面把「a,b」当两条展示与保存，后端 api 模式
 # 必须同口径切分，否则一个会话被拆成两个、计数与磁盘三方不一致。
 _LIST_SEPARATOR_PATTERN = re.compile(r"[\n,，]+")
 
@@ -1386,6 +1455,10 @@ def coerce_config_value(spec: ConfigSpec, raw: Any, fallback: Any) -> Any:
         # 空值回落默认模板（面板留空即复位）：唯一实现点在读侧，复位值单源
         # 于规格表 reset_default。
         text = str(raw or "").translate(_SURROGATE_CHARS).strip()
+        if spec.key == "decision_prompt_template" and text:
+            digest = hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()
+            if digest in _OLD_DECISION_PROMPT_HASHES:
+                return spec.reset_value
         return _truncate_text(spec, text or spec.reset_value)
     if spec.kind == "list":
         try:
@@ -1435,9 +1508,14 @@ def read_config_value(spec: ConfigSpec, config: Any) -> Any:
 class Settings:
     enabled: bool
     judge_provider_id: str
+    decision_provider_id: str
+    decision_backend: str
     decision_prompt_template: str
+    bot_name: str
+    bot_aliases: list[str]
     decision_history_min_messages: int
     decision_temperature: float
+    decision_threshold: float
     decision_timeout_sec: float
     decision_model_enabled: bool
     reply_length_mode: str
@@ -1448,7 +1526,6 @@ class Settings:
     mention_mode: str
     mention_probability: int
     log_reply_content: bool
-    bot_aliases: list[str]
     whitelist: set[str]
     enabled_private_sessions: bool
     abandon_stale_on_new_message: bool
@@ -1481,12 +1558,10 @@ class Settings:
 
     @property
     def vision_judge_provider_resolved(self) -> str:
-        """判断阶段实际使用的识图 Provider ID。
-
-        判断阶段触发频率高，允许单独指定更便宜的识图模型；留空跟随判断模型
-        本身（``judge_provider_id``），后者留空则由 adapter 回落当前会话模型。
-        """
-        return self.vision_judge_provider_id or self.judge_provider_id
+        """Decision 只做判断，识图默认由当前会话的聊天模型处理。"""
+        return self.vision_judge_provider_id or (
+            self.judge_provider_id if self.decision_backend == "llm" else ""
+        )
 
     @property
     def vision_enabled(self) -> bool:
@@ -1499,13 +1574,10 @@ class Settings:
 
     @property
     def decision_prompt_custom(self) -> bool:
-        """用户是否自定义了判断提示词（空值与内置默认都算「未自定义」）。
-
-        比照 ``ConfigSpec.reset_value`` 而非模板常量的字形，与读侧落盘、
-        面板填充取同一表达式。
-        """
-        default_prompt = CONFIG_SPEC_BY_KEY["decision_prompt_template"].reset_value
-        return self.decision_prompt_template != default_prompt
+        return self.decision_prompt_template not in {
+            DEFAULT_DECISION_PROMPT_TEMPLATE,
+            DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE,
+        }
 
     def apply(self, other: Settings) -> None:
         """原地写入另一实例的全部字段，保持对象身份不变。

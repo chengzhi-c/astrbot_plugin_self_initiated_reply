@@ -55,35 +55,21 @@ export function uniqueWhitelistItems(text, parsedItems = null) {
 export function summarizeWhitelist(text, parsedItems = null) {
   const items = parsedItems || parseWhitelist(text);
   const unique = uniqueWhitelistItems(text, items);
-  if (unique.length === 0) return "未配置会话（留空则不主动回复任何会话）";
-  let pureNumbers = 0;
-  let keys = 0;
-  let umos = 0;
-  let unknown = 0;
-  for (const item of unique) {
-    const kind = whitelistKind(item);
-    if (kind === "number") pureNumbers += 1;
-    else if (kind === "key") keys += 1;
-    else if (kind === "umo") umos += 1;
-    else unknown += 1;
-  }
-  const parts = [];
-  if (pureNumbers > 0) parts.push(`${pureNumbers} 个纯群号`);
-  if (keys > 0) parts.push(`${keys} 个群键`);
-  if (umos > 0) parts.push(`${umos} 个完整 UMO`);
-  if (unknown > 0) parts.push(`${unknown} 条格式无法识别`);
-  const dupText = items.length > unique.length ? ` · 存在 ${items.length - unique.length} 处重复` : "";
+  if (unique.length === 0) return "未配置会话，不会主动回复任何会话";
   // 说「共 N 条」不说「有效」：这里不校验字符集与长度，保存时会被后端拦下的
   // 非法条目一样被计数。用「有效」会让运营者以为这些会话真的生效了。
-  const base = `共 ${unique.length} 条（${parts.join("，")}）${dupText}`;
+  let summary = `共 ${unique.length} 条`;
+  if (items.length > unique.length) summary += ` · 合并 ${items.length - unique.length} 条重复`;
   if (unique.length > WHITELIST_MAX_COUNT)
-    return `${base} · 超过 ${WHITELIST_MAX_COUNT} 条上限，多余条目会被截断或拒绝`;
-  return base;
+    summary += ` · 超过 ${WHITELIST_MAX_COUNT} 条上限，多余条目会被截断或拒绝`;
+  return summary;
 }
 const PROMPT_PREVIEW_VALUES = {
   session: "aiocqhttp:GroupMessage:demo_group_001",
-  trigger: "message_delay",
+  bot_name: "",
   bot_aliases: "阿绪, 咕咕",
+  history_limit: "8",
+  trigger: "message_delay",
   latest_message: "这个问题有没有更稳一点的做法？",
   recent_messages: [
     "[小林] 我刚试了下，直接改参数好像会让回复变得太积极。",
@@ -102,11 +88,12 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
 }
-export function renderPromptTemplateHtml(template, values = PROMPT_PREVIEW_VALUES) {
+export function renderPromptTemplateHtml(template, values = {}) {
   const escapedTemplate = escapeHtml(template);
+  const previewValues = { ...PROMPT_PREVIEW_VALUES, ...values };
   return escapedTemplate.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key) => {
-    if (Object.hasOwn(values, key)) {
-      const val = escapeHtml(values[key]);
+    if (Object.hasOwn(previewValues, key)) {
+      const val = escapeHtml(previewValues[key]);
       return `<span class="prompt-var-tag" title="变量 {${key}}">${val}</span>`;
     }
     return match;

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from astrbot.api.event import AstrMessageEvent
 
 from .models import (
+    DECISION_HISTORY_FLOOR,
     MAX_WHITELIST_SIZE,
     CheckTrigger,
     SessionState,
@@ -169,6 +170,13 @@ def status_text(
         running_line = f"状态: 正在关闭，持久开关: {runtime_enabled}"
     else:
         running_line = f"运行中: {runtime_enabled}"
+    if settings.decision_backend == "decision":
+        decision_provider = settings.decision_provider_id or "宿主默认判断模型"
+        decision_mode = f"Decision API，阈值 {settings.decision_threshold:g}"
+    else:
+        decision_provider = settings.judge_provider_id or "当前会话模型"
+        decision_mode = "LLM JSON"
+    history_floor = max(DECISION_HISTORY_FLOOR, settings.decision_history_min_messages)
     return "\n".join(
         [
             "主动回复状态",
@@ -179,9 +187,9 @@ def status_text(
             f"新消息放弃旧回复: {'启用' if settings.abandon_stale_on_new_message else '关闭'}",
             f"白名单数量: {len(settings.whitelist)}",
             f"判断模型: {'启用' if settings.decision_model_enabled else '关闭'}，"
-            f"Provider: {settings.judge_provider_id or '当前会话模型'}",
+            f"方式: {decision_mode}，模型: {decision_provider}",
             f"判断提示词: {'自定义' if settings.decision_prompt_custom else '默认'}",
-            f"最少上下文消息数: {settings.decision_history_min_messages} 条",
+            f"补读历史: {settings.decision_history_min_messages} 条（参考至少 {history_floor} 条）",
             # 延迟显示**生效值**而不是配置值：调度器实际用的是
             # max(message_delay_sec, min_silence_sec)，两者不一致时打配置值
             # 会让用户以为调低了延迟却毫无变化（默认 60/45 恰好相等，所以这个

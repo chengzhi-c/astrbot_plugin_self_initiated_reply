@@ -351,7 +351,8 @@
           <button
             class="btn primary action-save"
             id="saveTopBtn"
-            type="button"
+            type="submit"
+            form="configForm"
             aria-label="保存配置"
           >
             <span class="spinner" aria-hidden="true"></span>
@@ -497,13 +498,13 @@
             <div class="master-readouts">
               <div class="readout" id="decisionModelStat">
                 <span class="readout-label"
-                  ><i class="stat-dot" aria-hidden="true"></i>判断模型</span
+                  ><i class="stat-dot" aria-hidden="true"></i>模型判断</span
                 >
                 <strong id="decisionModelStatus" aria-live="polite">-</strong>
               </div>
               <div class="readout is-info">
                 <span class="readout-label"
-                  ><i class="stat-dot" aria-hidden="true"></i>生效会话</span
+                  ><i class="stat-dot" aria-hidden="true"></i>白名单</span
                 >
                 <strong id="whitelistCount">-</strong>
               </div>
@@ -522,7 +523,7 @@
             <div class="field">
               <div class="field-label-row">
                 <label class="field-label" for="whitelistInput"
-                  >白名单会话 UMO / QQ 群号<em>每行一个</em></label
+                  >白名单会话</label
                 >
                 <button
                   type="button"
@@ -541,7 +542,8 @@
                 rows="2"
                 spellcheck="false"
                 aria-describedby="whitelistError whitelistSummary"
-                placeholder="留空则任何会话都不会主动回复&#10;群聊可填完整 UMO，也可直接填 QQ 群号（也支持逗号分隔）"
+                aria-description="每行一个会话 UMO 或 QQ 群号；留空则不主动回复任何会话"
+                placeholder="每行一个会话 UMO 或 QQ 群号"
               ></textarea>
               <div class="whitelist-bar">
                 <!-- 文案由 config-form.mjs 的 summarizeWhitelist 单源写入：这里再抄一份
@@ -603,19 +605,13 @@
               data-provider-manual="off"
             >
               <label class="field-label" for="proactiveProviderSelect"
-                >主动回复使用的模型</label
+                >主动回复模型</label
               >
               <div class="provider-control">
-                <select
-                  id="proactiveProviderSelect"
-                  aria-describedby="proactiveProviderHint"
-                >
+                <select id="proactiveProviderSelect">
                   <option value="">使用当前会话模型</option>
                 </select>
               </div>
-              <p class="field-hint" id="proactiveProviderHint">
-                留空则跟随会话聊天用的模型。
-              </p>
             </div>
 
             <div
@@ -628,7 +624,8 @@
               <div class="provider-control">
                 <select
                   id="proactiveFallbackSelect"
-                  aria-describedby="proactiveFallbackHint"
+                  title="按顺序尝试；留空沿用 AstrBot 的备用模型。"
+                  aria-description="按顺序尝试；留空沿用 AstrBot 的备用模型。"
                 ></select>
                 <button type="button" class="btn-link" id="proactiveFallbackAddBtn">
                   添加
@@ -641,30 +638,26 @@
                 role="status"
                 aria-live="polite"
               ></span>
-              <p class="field-hint" id="proactiveFallbackHint">
-                主模型失败或超时后按这个顺序依次尝试；留空则沿用 AstrBot 里配置的备用顺序。
-              </p>
             </div>
 
             <div class="field-grid model-grid">
               <label class="field">
-                <span class="field-label" id="proactiveRetriesLabel">单模型请求尝试次数</span>
+                <span class="field-label" id="proactiveRetriesLabel">单模型最多请求<em>次 · 含首次</em></span>
                 <input
                   type="number"
                   id="proactiveRetriesInput"
                   aria-labelledby="proactiveRetriesLabel"
                   data-integer
                   data-config-key="proactive_request_max_retries"
-                  aria-describedby="proactiveRetriesHint"
+                  title="含首次请求；默认 1，超时即切下一个模型。"
+                  aria-description="含首次请求；默认 1，超时即切下一个模型。"
                   min="1"
                   max="10"
                   step="1"
                 />
-                <p class="field-hint" id="proactiveRetriesHint">
-                  最大次数含首次请求。默认 1，超时即切下一个模型。
-                </p>
               </label>
             </div>
+            <p class="field-hint" id="providerListState" role="status" aria-live="polite"></p>
           </section>
 
           <!-- 第三层：什么时候开口。按「量的是什么」分组，显式标注起算点 -->
@@ -696,7 +689,7 @@
                     />
                   </label>
                   <label class="field">
-                    <span class="field-label" id="minSilenceInputLabel">最小静默<em>秒</em></span>
+                    <span class="field-label" id="minSilenceInputLabel">最小静默<em>秒 · 0 不限</em></span>
                     <input
                       type="number"
                       id="minSilenceInput" aria-labelledby="minSilenceInputLabel"
@@ -705,9 +698,9 @@
                       min="0"
                       max="86400"
                       step="10"
-                      aria-describedby="minSilenceHint"
+                      title="0 表示不要求静默；按会话独立计时。"
+                      aria-description="0 表示不要求静默；按会话独立计时。"
                     />
-                    <p class="field-hint" id="minSilenceHint">0 不要求静默</p>
                   </label>
                 </div>
               </fieldset>
@@ -718,7 +711,7 @@
                 </legend>
                 <div class="field-grid">
                   <label class="field">
-                    <span class="field-label" id="cooldownInputLabel">冷却<em>秒</em></span>
+                    <span class="field-label" id="cooldownInputLabel">冷却<em>秒 · 0 不限</em></span>
                     <input
                       type="number"
                       id="cooldownInput" aria-labelledby="cooldownInputLabel"
@@ -727,9 +720,9 @@
                       min="0"
                       max="86400"
                       step="60"
-                      aria-describedby="cooldownHint"
+                      title="0 表示不限制；按会话独立计时。"
+                      aria-description="0 表示不限制；按会话独立计时。"
                     />
-                    <p class="field-hint" id="cooldownHint">0 不限制，按会话计时</p>
                   </label>
                 </div>
               </fieldset>
@@ -740,7 +733,7 @@
                 </legend>
                 <div class="field-grid">
                   <label class="field">
-                    <span class="field-label" id="minContextInputLabel">少于多少条时补读历史</span>
+                    <span class="field-label" id="minContextInputLabel">补读历史<em>条 · 最少参考 8 条</em></span>
                     <input
                       type="number"
                       id="minContextInput" aria-labelledby="minContextInputLabel"
@@ -749,9 +742,9 @@
                       min="0"
                       max="50"
                       step="1"
-                      aria-describedby="minContextHint"
+                      title="参考条数至少 8 条：0 只用本插件缓存；1–8 从宿主历史补齐到 8 条；9–50 按填写条数补齐。"
+                      aria-description="参考条数至少 8 条：0 只用本插件缓存；1–8 从宿主历史补齐到 8 条；9–50 按填写条数补齐。"
                     />
-                    <p class="field-hint" id="minContextHint">0 只用已记录的消息</p>
                   </label>
                 </div>
               </fieldset>
@@ -768,68 +761,26 @@
               </h2>
             </div>
 
-            <label class="toggle-row">
-              <input
-                type="checkbox"
-                id="decisionModelInput"
-                data-config-key="decision_model_enabled"
-              />
-              <span>启用提示词判断模型</span>
-            </label>
-
-
-            <div class="field-grid model-grid">
-              <div
-                class="provider-field"
-                id="judgeProviderField"
-                data-config-key="judge_provider_id"
-                data-config-control="judge"
-              >
-                <label class="field-label" for="judgeProviderSelect"
-                  >判断模型 Provider</label
-                >
-                <div class="provider-control">
-                  <select id="judgeProviderSelect">
-                    <option value="">使用当前会话默认模型</option>
-                  </select>
-                  <button
-                    class="btn-link"
-                    id="providerManualBtn"
-                    type="button"
-                    aria-controls="judgeProviderInput"
-                    aria-expanded="false"
-                  >
-                    手动输入
-                  </button>
-                </div>
+            <div class="decision-setup">
+              <label class="toggle-row">
                 <input
-                  class="provider-manual-input"
-                  type="text"
-                  id="judgeProviderInput"
-                  placeholder="留空使用当前会话默认模型"
-                  aria-label="手动填写判断模型 Provider ID"
-                  aria-description="留空表示使用当前会话默认模型"
-                  maxlength="200"
-                  hidden
+                  type="checkbox"
+                  id="decisionModelInput"
+                  data-config-key="decision_model_enabled"
                 />
+                <span>启用模型判断</span>
+              </label>
 
-                <span
-                  class="field-hint"
-                  id="providerListState"
-                  role="status"
-                  aria-live="polite"
-                ></span>
-              </div>
               <label class="field">
-                <span class="field-label" id="decisionTempInputLabel">判断温度</span>
-                <input
-                  type="number"
-                  id="decisionTempInput" aria-labelledby="decisionTempInputLabel"
-                  data-config-key="decision_temperature"
-                  min="0"
-                  max="2"
-                  step="0.1"
-                />
+                <span class="field-label" id="decisionBackendInputLabel">判断模式</span>
+                <select
+                  id="decisionBackendInput"
+                  data-config-key="decision_backend"
+                  aria-labelledby="decisionBackendInputLabel"
+                >
+                  <option value="llm">LLM 模式</option>
+                  <option value="decision">Decision API（4.29.4+）</option>
+                </select>
               </label>
               <label class="field">
                 <span class="field-label" id="decisionTimeoutInputLabel">判断超时<em>秒</em></span>
@@ -844,9 +795,119 @@
               </label>
             </div>
 
+            <div
+              class="field-grid model-grid"
+              id="llmDecisionOptions"
+              data-decision-mode="llm"
+            >
+              <div
+                class="provider-field"
+                id="judgeProviderField"
+                data-config-key="judge_provider_id"
+                data-config-control="judge"
+              >
+                <label class="field-label" for="judgeProviderSelect"
+                  >判断模型</label
+                >
+                <div class="provider-control">
+                  <select id="judgeProviderSelect">
+                    <option value="">使用当前会话 LLM</option>
+                  </select>
+                  <input
+                    class="provider-manual-input"
+                    type="text"
+                    id="judgeProviderInput"
+                    placeholder="留空使用当前会话默认模型"
+                    aria-label="手动填写 LLM Provider ID"
+                    aria-description="留空表示使用当前会话默认模型"
+                    maxlength="200"
+                    hidden
+                  />
+                  <button
+                    class="btn-link"
+                    id="providerManualBtn"
+                    type="button"
+                    aria-controls="judgeProviderInput"
+                    aria-expanded="false"
+                  >
+                    手动输入
+                  </button>
+                </div>
+              </div>
+              <label class="field">
+                <span class="field-label" id="decisionTempInputLabel">判断温度</span>
+                <input
+                  type="number"
+                  id="decisionTempInput" aria-labelledby="decisionTempInputLabel"
+                  data-config-key="decision_temperature"
+                  min="0"
+                  max="2"
+                  step="0.1"
+                />
+              </label>
+            </div>
+
+            <div
+              class="field-grid model-grid"
+              id="nativeDecisionOptions"
+              data-decision-mode="decision"
+              hidden
+            >
+              <div
+                class="provider-field"
+                id="decisionProviderField"
+                data-config-key="decision_provider_id"
+                data-config-control="decision"
+              >
+                <label class="field-label" for="decisionProviderSelect"
+                  >判断模型</label
+                >
+                <select id="decisionProviderSelect">
+                  <option value="">使用默认判断模型</option>
+                </select>
+              </div>
+              <label class="field">
+                <span class="field-label" id="decisionThresholdInputLabel"
+                  >判断阈值<em>0–1 · 越高越保守</em></span
+                >
+                <input
+                  type="number"
+                  id="decisionThresholdInput"
+                  data-config-key="decision_threshold"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  aria-labelledby="decisionThresholdInputLabel"
+                  title="概率达到阈值才回复；越高越保守。"
+                  aria-description="概率达到阈值才回复；越高越保守。"
+                />
+              </label>
+            </div>
+
+            <p
+              class="decision-notice"
+              id="decisionApiStatus"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></p>
+
+            <label class="field bot-name-field">
+              <span class="field-label" id="botNameInputLabel">Bot 名称</span>
+              <input
+                id="botNameInput"
+                type="text"
+                data-config-key="bot_name"
+                data-config-transform="trim"
+                maxlength="200"
+                placeholder="例如：小月"
+                aria-labelledby="botNameInputLabel"
+              />
+            </label>
+
             <div class="prompt-workspace">
               <label class="prompt-editor">
-                <span class="field-label">判断提示词</span>
+                <span class="field-label" id="decisionPromptLabel">判断提示词</span>
                 <textarea
                   id="decisionPromptInput"
                   data-config-key="decision_prompt_template"
@@ -864,7 +925,6 @@
               >
                 <div class="prompt-preview-head">
                   <h3 id="promptPreviewTitle">提示词预览</h3>
-                  <span class="muted">示例变量</span>
                 </div>
                 <pre class="prompt-preview" id="promptPreview"></pre>
               </section>
@@ -873,9 +933,6 @@
                 <button class="btn danger" id="resetPromptBtn" type="button">
                   恢复默认提示词
                 </button>
-                <span class="reset-hint"
-                  >此操作会用内置默认模板覆盖当前提示词，点击保存后生效。</span
-                >
               </div>
             </div>
 
@@ -883,36 +940,44 @@
               <summary>提示词变量帮助</summary>
               <div class="details-body">
                 <p class="muted">
-                  预览只替换变量；运行时还会追加最近消息、JSON 输出约定与引用提示。
+                  LLM 模式：模板是完整判断提示词，缺失的聊天记录与 JSON 输出要求自动补充。Decision 模式：编辑框只保存判断规则；判断问题自动注入，聊天上下文作为 state 证据自动读取。
                 </p>
                 <dl class="variable-list">
                   <div>
                     <dt>{session}</dt>
-                    <dd>当前会话 UMO，用于区分平台、群聊或私聊。</dd>
+                    <dd>当前会话标识。</dd>
                   </div>
                   <div>
-                    <dt>{trigger}</dt>
-                    <dd>触发类型，例如消息延迟、后台巡检或手动检查。</dd>
+                    <dt>{bot_name}</dt>
+                    <dd>配置的 Bot 名称。</dd>
                   </div>
                   <div>
                     <dt>{bot_aliases}</dt>
-                    <dd>Bot 名称和别名列表，帮助判断用户是否在叫 Bot。</dd>
+                    <dd>Bot 昵称，兼容旧模板。</dd>
+                  </div>
+                  <div>
+                    <dt>{trigger}</dt>
+                    <dd>触发来源。</dd>
                   </div>
                   <div>
                     <dt>{latest_message}</dt>
-                    <dd>最近一条可观察的用户消息文本。</dd>
+                    <dd>最近一条消息。</dd>
                   </div>
                   <div>
                     <dt>{recent_messages}</dt>
-                    <dd>最近上下文消息，通常是判断是否适合接话的主要依据。</dd>
+                    <dd>最近聊天记录。</dd>
+                  </div>
+                  <div>
+                    <dt>{history_limit}</dt>
+                    <dd>判断参考的最近消息条数（补读历史与 8 条下限的较大值）。</dd>
                   </div>
                   <div>
                     <dt>{last_message_age_sec}</dt>
-                    <dd>距离最近一条消息过去的秒数。</dd>
+                    <dd>距最近消息的秒数。</dd>
                   </div>
                   <div>
                     <dt>{last_reply_age_sec}</dt>
-                    <dd>距离本插件上次主动回复过去的秒数。</dd>
+                    <dd>距上次主动回复的秒数。</dd>
                   </div>
                 </dl>
               </div>
@@ -924,15 +989,11 @@
                 <select
                   id="quoteModeInput" aria-labelledby="quoteModeInputLabel"
                   data-config-key="quote_mode"
-                  aria-describedby="quoteModeHint"
                 >
                   <option value="off">不引用</option>
                   <option value="model">由判断模型决定</option>
                   <option value="random">按概率引用</option>
                 </select>
-                <p class="field-hint" id="quoteModeHint">
-                  引用本次回复依据的消息；平台不支持引用时降级为普通发送
-                </p>
               </label>
               <label class="field">
                 <span class="field-label" id="quoteProbabilityInputLabel">引用概率<em>%</em></span>
@@ -944,22 +1005,15 @@
                   min="0"
                   max="100"
                   step="5"
-                  aria-describedby="quoteProbabilityHint"
                 />
-                <p class="field-hint" id="quoteProbabilityHint">
-                  按概率引用或模型未表态时生效
-                </p>
               </label>
               <label class="field">
                 <span class="field-label" id="mentionModeInputLabel">主动回复 @ 对方</span>
-                <select id="mentionModeInput" aria-labelledby="mentionModeInputLabel" data-config-key="mention_mode" aria-describedby="mentionModeHint">
+                <select id="mentionModeInput" aria-labelledby="mentionModeInputLabel" data-config-key="mention_mode">
                   <option value="off">不 @（默认）</option>
                   <option value="always">每次都 @</option>
                   <option value="random">按概率 @</option>
                 </select>
-                <p class="field-hint" id="mentionModeHint">
-                  @ 本次回复依据消息的发送者；取不到发送者时降级为普通发送
-                </p>
               </label>
               <label class="field">
                 <span class="field-label" id="mentionProbabilityInputLabel">@ 概率<em>%</em></span>
@@ -971,9 +1025,7 @@
                   min="0"
                   max="100"
                   step="5"
-                  aria-describedby="mentionProbabilityHint"
                 />
-                <p class="field-hint" id="mentionProbabilityHint">仅在按概率 @ 时生效</p>
               </label>
             </div>
           </section>
@@ -988,27 +1040,38 @@
               >
             </summary>
             <div class="details-body">
-              <label class="toggle-row">
+              <label
+                class="toggle-row"
+                title="与正常 @Bot 回复使用同一套工具。"
+                aria-description="与正常 @Bot 回复使用同一套工具。"
+              >
                 <input
                   type="checkbox"
                   id="proactiveInheritToolsInput"
                   data-config-key="proactive_inherit_tools"
+                  aria-describedby="inheritToolsNote"
                 />
-                <span>允许继承插件工具（与正常 @Bot 回复一致）</span>
+                <span>允许继承插件工具</span>
               </label>
-              <p class="muted">
-                默认不开放任何工具；开启后群聊消息可间接触发插件工具，Shell/Python、浏览器、定时任务等仍禁用。
+              <p class="muted" id="inheritToolsNote">
+                开启后群聊消息可间接触发插件工具；Shell/Python、浏览器、定时任务等仍禁用。
               </p>
-              <label class="toggle-row">
+              <label
+                class="toggle-row is-disabled"
+                title="复用提示缓存前缀；仅在继承工具时生效。"
+                aria-description="复用提示缓存前缀；仅在继承工具时生效。"
+              >
                 <input
                   type="checkbox"
                   id="proactivePreserveToolSchemaInput"
                   data-config-key="proactive_preserve_tool_schema"
+                  aria-describedby="preserveToolSchemaNote"
+                  disabled
                 />
-                <span>保留危险工具定义，复用提示缓存前缀</span>
+                <span>保留危险工具定义</span>
               </label>
-              <p class="muted">
-                沿用普通回复的工具 schema 模式；定时任务等危险工具只保留定义，调用仍被拦截。缓存命中由模型决定。
+              <p class="muted" id="preserveToolSchemaNote">
+                危险工具只保留定义、不执行；缓存命中取决于模型。
               </p>
             </div>
           </details>
@@ -1029,7 +1092,7 @@
                   id="visionJudgeEnabledInput"
                   data-config-key="vision_judge_enabled"
                 />
-                <span>判断模型识图（判断是否接话时看图）</span>
+                <span>判断模型识图</span>
               </label>
               <label class="toggle-row">
                 <input
@@ -1037,7 +1100,7 @@
                   id="visionMainEnabledInput"
                   data-config-key="vision_main_enabled"
                 />
-                <span>主模型识图（生成回复正文时看图）</span>
+                <span>主模型识图</span>
               </label>
               <label class="toggle-row">
                 <input
@@ -1051,7 +1114,7 @@
               <div class="field-grid">
                 <div class="field provider-cell">
                   <label class="field-label" for="visionProviderSelect"
-                    >识图模型 Provider</label
+                    >识图模型</label
                   >
                   <div
                     class="provider-field"
@@ -1063,6 +1126,15 @@
                       <select id="visionProviderSelect">
                         <option value="">跟随主模型（原图直传）</option>
                       </select>
+                      <input
+                        class="provider-manual-input"
+                        type="text"
+                        id="visionProviderInput"
+                        placeholder="手动输入 Provider ID"
+                        aria-label="手动填写识图模型 Provider ID"
+                        maxlength="200"
+                        hidden
+                      />
                       <button
                         type="button"
                         class="btn-link"
@@ -1073,20 +1145,11 @@
                         手动输入
                       </button>
                     </div>
-                    <input
-                      class="provider-manual-input"
-                      type="text"
-                      id="visionProviderInput"
-                      placeholder="手动输入 Provider ID"
-                      aria-label="手动填写识图模型 Provider ID"
-                      maxlength="200"
-                      hidden
-                    />
                   </div>
                 </div>
                 <div class="field provider-cell">
                   <label class="field-label" for="visionJudgeProviderSelect"
-                    >判断阶段识图 Provider</label
+                    >判断阶段识图模型</label
                   >
                   <div
                     class="provider-field"
@@ -1096,8 +1159,17 @@
                   >
                     <div class="provider-control">
                       <select id="visionJudgeProviderSelect">
-                        <option value="">与判断模型一致</option>
+                        <option value="">自动选择聊天模型</option>
                       </select>
+                      <input
+                        class="provider-manual-input"
+                        type="text"
+                        id="visionJudgeProviderInput"
+                        placeholder="手动输入 Provider ID"
+                        aria-label="手动填写判断阶段识图 Provider ID"
+                        maxlength="200"
+                        hidden
+                      />
                       <button
                         type="button"
                         class="btn-link"
@@ -1108,15 +1180,6 @@
                         手动输入
                       </button>
                     </div>
-                    <input
-                      class="provider-manual-input"
-                      type="text"
-                      id="visionJudgeProviderInput"
-                      placeholder="手动输入 Provider ID"
-                      aria-label="手动填写判断阶段识图 Provider ID"
-                      maxlength="200"
-                      hidden
-                    />
                   </div>
                 </div>
                 <div class="field-row">
@@ -1172,28 +1235,11 @@
                   class="muted"
                   id="cleanupImageCacheState"
                   aria-live="polite"
-                  >过期图片由后台定时清理</span
-                >
+                ></span>
               </div>
-
-              <p class="muted">图片描述不写入会话历史。</p>
             </div>
           </details>
 
-          <div class="actions form-actions">
-            <button class="btn primary" type="submit" id="saveBottomBtn">
-              <span class="spinner" aria-hidden="true"></span>
-              <svg class="inline-icon" aria-hidden="true">
-                <use href="#i-save" />
-              </svg>
-              <span class="btn-label">保存配置</span>
-            </button>
-            <span
-              class="save-state"
-              id="configSaveState"
-              aria-live="polite"
-            ></span>
-          </div>
         </form>
       </main>
     </div>
@@ -1211,7 +1257,12 @@
         aria-live="polite"
         >已同步</span
       >
-      <button class="btn primary" id="saveMobileBtn" type="button">
+      <button
+        class="btn primary"
+        id="saveMobileBtn"
+        type="submit"
+        form="configForm"
+      >
         <span class="spinner" aria-hidden="true"></span>
         <svg class="inline-icon" aria-hidden="true"><use href="#i-save" /></svg>
         <span class="btn-label">保存配置</span>

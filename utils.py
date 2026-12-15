@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import math
 import re
 import unicodedata
 from collections.abc import Callable, Iterator
@@ -104,7 +103,7 @@ _UMO_PARTS = 3
 _EXCEPTION_URL_PATTERN = re.compile(r"(?:data:[^,\s'\"<>]*,|[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s'\"<>]+")
 
 # 同上的**相对路径**形态：urllib3 的 MaxRetryError 把请求 URL 拆成
-# "... Max retries exceeded with url: /v1/chat?api_key=sk-...&x=1 (Caused by ...)"，
+# "... Max retries exceeded with url: /v1/chat?api_key=... (Caused by ...)"，
 # 没有 scheme://，上面的模式匹配不到，但仍需过滤日志和裁决理由中的 query 凭证。
 # 只认「以 / 开头且带 query」的片段，且前一个字符不能是
 # 单词字符或斜杠——否则会切进绝对 URL 的 path 部分重复脱敏，也会误伤
@@ -180,6 +179,14 @@ def redact_sensitive_text(text: str) -> str:
 
 def redact_exc_text(exc: BaseException) -> str:
     return redact_sensitive_text(str(exc))
+
+
+class DecisionCallError(RuntimeError):
+    """Decision API 调用失败；``reason`` 可安全写入状态与日志。"""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(detail or reason)
+        self.reason = reason
 
 
 async def maybe_await(value: Any) -> Any:
@@ -428,8 +435,8 @@ def parse_decision_json(text: str) -> dict[str, Any] | None:
         should_reply = raw_reply
     elif isinstance(raw_reply, str):
         should_reply = raw_reply.strip().lower() in MODEL_JSON_TRUE_WORDS
-    elif isinstance(raw_reply, (int, float)) and math.isfinite(raw_reply):
-        should_reply = bool(raw_reply)
+    elif isinstance(raw_reply, (int, float)) and raw_reply in (0, 1):
+        should_reply = raw_reply == 1
     else:
         return None  # 无效类型
 
@@ -458,8 +465,8 @@ def parse_decision_json(text: str) -> dict[str, Any] | None:
             if normalized in MODEL_JSON_TRUE_WORDS
             else (False if normalized in MODEL_JSON_FALSE_WORDS else None)
         )
-    elif isinstance(raw_quote, (int, float)):
-        quote = bool(raw_quote)
+    elif isinstance(raw_quote, (int, float)) and raw_quote in (0, 1):
+        quote = raw_quote == 1
     else:
         quote = None
 
@@ -668,7 +675,9 @@ def is_at_or_wake_command_event(event: AstrMessageEvent) -> bool:
 
 
 def is_explicit_direct_call(event: AstrMessageEvent, text: str) -> bool:
-    if is_at_or_wake_command_event(event):
+    # 宿主默认 friend_message_needs_wake_prefix=false，会把所有私聊消息标成
+    # is_at_or_wake_command；那只是私聊必达，不是用户点名，不能据此忽略私聊消息。
+    if is_at_or_wake_command_event(event) and not session_is_private(event_umo(event)):
         return True
     self_id = event_self_id(event)
     if self_id:

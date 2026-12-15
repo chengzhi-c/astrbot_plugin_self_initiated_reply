@@ -7,24 +7,51 @@
   },
   "decision_model_enabled": {
     "type": "bool",
-    "description": "启用判断模型",
-    "hint": "开启后，普通消息会先用提示词判断是否适合主动回复；关闭后只有后台巡检与手动检查会触发。",
+    "description": "启用主动回复判断",
+    "hint": "开启后判断普通消息；关闭后仅后台巡检与手动检查会触发。",
     "default": true
+  },
+  "decision_backend": {
+    "type": "string",
+    "description": "判断方式",
+    "hint": "LLM 模式需 AstrBot 4.23.3+；Decision 模式需 4.29.4+。",
+    "options": ["llm", "decision"],
+    "labels": ["LLM 模式", "Decision API"],
+    "default": "llm"
   },
   "judge_provider_id": {
     "type": "string",
-    "description": "判断模型 Provider ID",
-    "hint": "留空使用当前会话模型；建议选择速度快、成本低的小模型。",
+    "description": "LLM 判断模型",
+    "hint": "留空使用当前会话模型。",
     "default": "",
     "_special": "select_provider"
+  },
+  "decision_provider_id": {
+    "type": "string",
+    "description": "Decision 判断模型",
+    "hint": "留空使用宿主默认判断模型；新版宿主控制台可在此选择。",
+    "default": "",
+    "_special": "select_provider_decision"
   },
   "decision_prompt_template": {
     "type": "text",
     "description": "判断提示词",
-    "hint": "留空使用内置默认模板。可用变量：{session}、{trigger}、{bot_aliases}、{last_message_age_sec}、{last_reply_age_sec}、{latest_message}、{recent_messages}。需输出 JSON：{\"should_reply\": true/false, \"reason\": \"理由\"}。",
+    "hint": "留空使用内置默认模板。可用变量：{session}、{bot_name}、{bot_aliases}、{history_limit}、{trigger}、{last_message_age_sec}、{last_reply_age_sec}、{latest_message}、{recent_messages}。LLM 模式为完整判断提示词（输出 JSON）；Decision 模式作为判断规则随问题传入，聊天上下文自动附加。",
     "default": "",
     "editor_mode": true,
     "editor_language": "text"
+  },
+  "bot_name": {
+    "type": "string",
+    "description": "Bot 名称",
+    "hint": "填写后随判断上下文发送；留空时沿用 Bot 昵称。",
+    "default": ""
+  },
+  "bot_aliases": {
+    "type": "list",
+    "description": "Bot 昵称",
+    "hint": "旧模板变量 {bot_aliases} 取这里的昵称；留空时使用 Bot 名称。",
+    "default": []
   },
   "decision_temperature": {
     "type": "float",
@@ -35,6 +62,17 @@
       "min": 0,
       "max": 2,
       "step": 0.1
+    }
+  },
+  "decision_threshold": {
+    "type": "float",
+    "description": "Decision 判断阈值",
+    "hint": "Decision 模式下，接话概率达到此值才回复。",
+    "default": 0.5,
+    "slider": {
+      "min": 0,
+      "max": 1,
+      "step": 0.01
     }
   },
   "decision_timeout_sec": {
@@ -50,9 +88,9 @@
   },
   "decision_history_min_messages": {
     "type": "int",
-    "description": "最少上下文消息数",
-    "hint": "判断是否接话前至少参考多少条当前会话上下文；缓存不足时会读取 AstrBot 当前会话历史补齐。0 表示只用本插件缓存。",
-    "default": 5,
+    "description": "补读历史条数",
+    "hint": "本地文本记录不足时从 AstrBot 当前会话历史补齐；参考条数至少 8 条（低于 8 按 8 条读取），填 0 表示不补读宿主历史、仅用本插件缓存（仍参考最近 8 条）。",
+    "default": 8,
     "slider": {
       "min": 0,
       "max": 50,
@@ -95,13 +133,14 @@
       "random"
     ],
     "description": "主动回复引用消息",
-    "hint": "不引用：默认；由判断模型决定：模型未表态时按「引用概率」兜底；按概率引用：每次按「引用概率」决定。不支持引用的平台请选「不引用」。",
+    "hint": "选择“由模型决定”时，LLM 输出 quote，Decision 在判断接话时一并判断引用（概率 ≥ 50%）；模型未表态时使用引用概率。",
+    "labels": ["不引用", "由模型决定", "按概率引用"],
     "default": "off"
   },
   "quote_probability": {
     "type": "int",
     "description": "引用概率（%）",
-    "hint": "0 表示从不引用，100 表示每次都引用。用于 random 模式，以及 model 模式下判断模型未给出引用决定时（例如手动检查）。",
+    "hint": "按概率引用或模型未给出引用决定时使用。",
     "default": 50,
     "slider": {
       "min": 0,
@@ -136,12 +175,6 @@
     "description": "日志记录主动回复内容",
     "hint": "开启后发送成功日志会附带文本预览，方便排查；担心隐私可关闭。",
     "default": false
-  },
-  "bot_aliases": {
-    "type": "list",
-    "description": "Bot 昵称",
-    "hint": "判断提示词的 {bot_aliases} 变量取这里的昵称。",
-    "default": []
   },
   "ignored_sender_ids": {
     "type": "list",
@@ -288,7 +321,7 @@
   },
   "proactive_request_max_retries": {
     "type": "int",
-    "description": "主动回复的单模型请求尝试次数",
+    "description": "主动回复的单模型最多请求次数",
     "hint": "最大请求尝试次数，含首次请求。超时与网络错误按这个次数重试，之后才切备用模型。默认 1 表示不重试、超时即切；调大只会让这一轮等更久。",
     "default": 1,
     "slider": {
@@ -343,7 +376,7 @@
   "vision_judge_provider_id": {
     "type": "string",
     "description": "判断阶段识图模型 Provider ID",
-    "hint": "单独指定判断阶段用哪个模型识图；可以填一个更便宜的 Vision 模型控制成本。留空则跟随判断模型本身。",
+    "hint": "留空时，LLM 模式使用判断用的聊天模型，Decision 模式使用当前会话模型。",
     "default": "",
     "_special": "select_provider"
   },

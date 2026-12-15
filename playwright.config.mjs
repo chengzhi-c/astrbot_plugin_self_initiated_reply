@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests",
-  testMatch: "frontend_browser.test.mjs",
+  testMatch: "frontend_smoke.test.mjs",
   fullyParallel: false,
   workers: 1,
   retries: 0,

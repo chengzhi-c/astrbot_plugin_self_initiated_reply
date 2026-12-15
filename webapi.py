@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 from collections import deque
+from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,9 @@ except ImportError:  # pragma: no cover - 旧宿主没有统一错误响应构�
 from .models import (
     CONFIG_SPEC_BY_KEY,
     CONFIG_SPECS,
+    DEFAULT_DECISION_CONTEXT_HEADER,
+    DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE,
+    DEFAULT_NATIVE_DECISION_QUESTION,
     PLUGIN_ID,
     PRINTABLE_CHAR_MIN,
     CheckTrigger,
@@ -83,10 +87,10 @@ def _provider_option(provider: Any) -> dict[str, str] | None:
     return {"id": provider_id, "label": f"{label} ({provider_id})"}
 
 
-def _collect_provider_options(plugin: SelfInitiatedReplyPlugin) -> list[dict[str, str]]:
+def _collect_provider_options(providers: Iterable[Any]) -> list[dict[str, str]]:
     options: list[dict[str, str]] = []
     seen: set[str] = set()
-    for provider in plugin.context.get_all_providers():
+    for provider in providers:
         option = _provider_option(provider)
         if not option or option["id"] in seen:
             continue
@@ -100,9 +104,13 @@ async def _api_get_config(plugin: SelfInitiatedReplyPlugin) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "ok": True,
         "runtime_enabled": plugin.runtime_enabled,
+        "decision_api_available": getattr(plugin.context, "decision", None) is not None,
         "config_revision": config_revision(plugin.settings),
         # 面板「恢复默认」填充值与读侧落盘同源于规格表。
         "decision_prompt_default": CONFIG_SPEC_BY_KEY["decision_prompt_template"].reset_value,
+        "decision_prompt_native_default": DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE,
+        "decision_prompt_native_question": DEFAULT_NATIVE_DECISION_QUESTION,
+        "decision_prompt_native_context": DEFAULT_DECISION_CONTEXT_HEADER,
     }
     for spec in panel_config_specs():
         payload[spec.key] = spec.canonical_value(getattr(plugin.settings, spec.attr))
@@ -110,9 +118,16 @@ async def _api_get_config(plugin: SelfInitiatedReplyPlugin) -> dict[str, Any]:
 
 
 async def _api_providers(plugin: SelfInitiatedReplyPlugin) -> dict[str, Any]:
-    """返回当前可选聊天 Provider。"""
+    """返回当前可选聊天和判断 Provider。"""
     try:
-        return {"ok": True, "providers": _collect_provider_options(plugin)}
+        context = plugin.context
+        return {
+            "ok": True,
+            "providers": _collect_provider_options(context.get_all_providers()),
+            "decision_providers": _collect_provider_options(
+                getattr(context.provider_manager, "decision_provider_insts", ())
+            ),
+        }
     except Exception as exc:
         logger.warning("[%s] api providers failed: %s", PLUGIN_ID, redact_exc_text(exc))
         return {"ok": False, "providers": [], "error": "Provider 列表读取失败"}

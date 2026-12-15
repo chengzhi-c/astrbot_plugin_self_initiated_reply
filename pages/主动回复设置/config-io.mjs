@@ -22,10 +22,10 @@ export function configSaveKeys(form) {
 	return configControls(form).map((control) => control.dataset.configKey);
 }
 
-function providerConfigKeys(form) {
-	return configControls(form)
-		.filter((control) => control.dataset.configControl)
-		.map((control) => control.dataset.configKey);
+function configControlIsActive(control, form) {
+	const decisionMode = control.closest("[data-decision-mode]")?.dataset.decisionMode;
+	if (!decisionMode) return true;
+	return decisionMode === form.querySelector('[data-config-key="decision_backend"]').value;
 }
 
 function configControlValue(control, providerControls) {
@@ -40,10 +40,12 @@ function configControlValue(control, providerControls) {
 
 export function buildConfigSaveBody(form, providerControls, baseRevision = "") {
 	const body = Object.fromEntries(
-		configControls(form).map((control) => [
-			control.dataset.configKey,
-			configControlValue(control, providerControls),
-		]),
+		configControls(form)
+			.filter((control) => configControlIsActive(control, form))
+			.map((control) => [
+				control.dataset.configKey,
+				configControlValue(control, providerControls),
+			]),
 	);
 	if (baseRevision) body.base_revision = baseRevision;
 	return body;
@@ -87,14 +89,26 @@ export function createConfigIo(deps) {
 		showToast,
 		setStatState,
 		renderPromptPreview,
+		updateDecisionBackend,
+		syncToolDependency,
 		providerControls,
 		fmtBool,
-		getProviderOptions,
 		isProviderListAvailable,
 	} = deps;
 	const coordinator = createConfigRequestCoordinator();
 	let numberFields = [];
 	let saveStateKind = "";
+	// 脏标记按「当前提交体 vs 上次加载/保存后的快照」判断，而不是听到任何
+	// input/change 就置脏：改回原值、切到另一模式再切回、点击已生效的
+	// 「恢复默认」都不应留下假的未保存提示。
+	let baselineSnapshot = "";
+	function snapshotConfig() {
+		return JSON.stringify(buildConfigSaveBody(getEls().configForm, providerControls));
+	}
+	function refreshDirty() {
+		if (!getState().configLoaded) return;
+		setDirty(snapshotConfig() !== baselineSnapshot);
+	}
 	// 「保存状态未知」的单点：POST 抛错与响应体校验失败是同一语义（无法确认服务
 	// 端是否已写入），状态、toast 文案与保存前置守卫同进同退，否则三处文案会各自漂移。
 	const SAVE_UNKNOWN_MESSAGE = "保存状态未知，请刷新配置后重试";
@@ -106,19 +120,9 @@ export function createConfigIo(deps) {
 	function setSaveState(message, state) {
 		saveStateKind = state;
 		const e = getEls();
-		if (!e.configSaveState) return;
-		// #configSaveState / #mobileSaveState 都是 aria-live="polite"，而
-		// setDirty 挂在每个 input/change 上：逐字相同就不写，否则同样一句「有未
-		// 保存改动」会在每次按键时被重新排进播报队列（同 #whitelistSummary 口径）。
-		if (e.configSaveState.textContent !== message)
-			e.configSaveState.textContent = message;
-		e.configSaveState.classList.remove("is-pending", "is-ok", "is-error", "is-saving");
-		// unknown 借用 error 的红样式：同样是「没存进去，要看一眼」。
 		const cssKind = state === "dirty" ? "pending" : state === "unknown" ? "error" : state;
-		if (cssKind) e.configSaveState.classList.add(`is-${cssKind}`);
-		// 失败态要有个不随 toast 消失的指示：三处保存入口同时染红。
 		const failed = state === "error" || state === "unknown";
-		[e.saveTopBtn, e.saveBottomBtn, e.saveMobileBtn].forEach((btn) => {
+		[e.saveTopBtn, e.saveMobileBtn].forEach((btn) => {
 			if (btn) btn.classList.toggle("is-failed", failed);
 		});
 		if (e.navSaveState) {
@@ -140,9 +144,7 @@ export function createConfigIo(deps) {
 		if (dirty) coordinator.markEdited();
 		setState({ isDirty: dirty });
 		const e = getEls();
-		// 四个脏值入口同源：桌面顶栏、移动端保存按钮、底部保存按钮与侧栏圆点。
-		// saveMobileBtn 必须在内，否则窄屏下唯一可见的保存入口没有未保存角标。
-		[e.saveTopBtn, e.saveMobileBtn, e.saveBottomBtn, e.navSaveDot].forEach((btn) => {
+		[e.saveTopBtn, e.saveMobileBtn, e.navSaveDot].forEach((btn) => {
 			if (btn) btn.classList.toggle("is-dirty", dirty);
 		});
 		// unknown/saving 的文案由 setSaveState 负责，这里不能盖掉。
@@ -150,7 +152,7 @@ export function createConfigIo(deps) {
 			e.navSaveState.textContent = dirty ? "有未保存改动" : "已同步";
 		// 刷新成功也会走到这里：失败外环随「已同步」一起清掉。
 		if (!dirty) {
-			[e.saveTopBtn, e.saveBottomBtn, e.saveMobileBtn].forEach((btn) => {
+			[e.saveTopBtn, e.saveMobileBtn].forEach((btn) => {
 				if (btn) btn.classList.remove("is-failed");
 			});
 		}
@@ -170,21 +172,17 @@ export function createConfigIo(deps) {
 	function attachDirtyListeners() {
 		const e = getEls();
 		if (!e.configForm) return;
-		e.configForm.addEventListener("change", () => setDirty(true));
+		e.configForm.addEventListener("change", refreshDirty);
 		e.configForm.addEventListener("input", (ev) => {
 			if (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")
-				setDirty(true);
+				refreshDirty();
 		});
 	}
 	function setSaving(loading) {
 		const e = getEls();
 		const { configLoaded, requiresConfigRefresh } = getState();
 		const blocked = loading || !configLoaded || requiresConfigRefresh;
-		const buttons = [
-			e.saveTopBtn,
-			e.saveMobileBtn,
-			e.saveBottomBtn,
-		];
+		const buttons = [e.saveTopBtn, e.saveMobileBtn];
 		buttons.forEach((btn) => {
 			if (!btn) return;
 			btn.classList.toggle("is-loading", loading);
@@ -201,13 +199,13 @@ export function createConfigIo(deps) {
 		// 只 parse 一次：计数与摘要共用同一结果（两者共用同一套分隔/去重规则，
 		// 分别调用会让同一份文本被切分三遍）。
 		const parsed = parseWhitelist(text);
-		// 计数取**去重后**的长度：这个读数的标签是「生效会话」，而后端把裸群键与
+		// 计数取**去重后**的长度：这个读数的标签是「白名单」，而后端把裸群键与
 		// 其群 UMO 视为同一会话（utils.session_whitelisted）。用未去重的 parsed.length
 		// 时，`12347` + `qq:GroupMessage:12347` 会让顶栏读 2 而下方的摘要读
 		// 「共 1 条」，两个数字互相矛盾。
 		// 注意读数本身不校验合法性：`bad"quote` 这种保存时会被后端拦下的条目也会
 		// 被计入。摘要文案因此说「共 N 条」而不是「有效」——顶栏那个
-		// 「生效会话 N」在有条目非法时同样偏乐观，保存被拦下时以字段报错为准。
+		// 「白名单 N」在有条目非法时同样偏乐观，保存被拦下时以字段报错为准。
 		const unique = uniqueWhitelistItems(text, parsed);
 		// 摘要与计数都在 input 事件上写，而 #whitelistSummary 是
 		// aria-live="polite"：textContent 赋值恒会替换文本节点，同一句话每敲一键
@@ -222,18 +220,10 @@ export function createConfigIo(deps) {
 	function formatWhitelist() {
 		const e = getEls();
 		if (!e.whitelistInput) return;
-		const before = e.whitelistInput.value;
-		const unique = uniqueWhitelistItems(before);
-		const after = unique.join("\n");
-		e.whitelistInput.value = after;
+		const unique = uniqueWhitelistItems(e.whitelistInput.value);
+		e.whitelistInput.value = unique.join("\n");
 		updateWhitelistFeedback();
-		// 仅在内容真变了时才置脏。已干净、已去重的列表点一下会写出逐字节相同的文本，
-		// 无条件置脏会让四个入口的「未保存」角标与 beforeunload 守卫凭空出现，
-		// 运营者被推着做一次没有意义的保存。比的是 parseWhitelist 之后的数组：
-		// 只改空行/首尾空白的名单语义完全等价（parseWhitelist 本来就切分并 trim），
-		// 却会让 beforeunload 守卫拦住一次没有改动的离开。
-		if (parseWhitelist(after).join("\n") !== parseWhitelist(before).join("\n"))
-			setDirty(true);
+		refreshDirty();
 		validateWhitelist();
 		showToast(
 			unique.length ? `已整理并保留 ${unique.length} 条` : "白名单已清空",
@@ -325,6 +315,7 @@ export function createConfigIo(deps) {
 	function validateAll() {
 		let firstBad = null;
 		for (const field of numberFields) {
+			if (!configControlIsActive(field.input, getEls().configForm)) continue;
 			if (!validateField(field) && !firstBad) firstBad = field.input;
 		}
 		if (firstBad) {
@@ -370,12 +361,23 @@ export function createConfigIo(deps) {
 	function applyConfigPayload(config) {
 		const e = getEls();
 		loadConfigControls(e.configForm, config, providerControls);
-		// 只有 GET /config 携带 decision_prompt_default（面板视图键）；POST 返回的
-		// config 是持久配置，不含它。此处若用 decision_prompt_template 兜底，会把用户
-		// 刚提交的值写成"默认"，「恢复默认提示词」随之变成空操作。
+		syncToolDependency?.();
+		// 默认模板只由 GET /config 提供，POST 返回的 config 不含它。
 		if (config.decision_prompt_default && e.decisionPromptInput) {
 			e.decisionPromptInput.dataset.defaultPrompt = config.decision_prompt_default;
+			e.decisionPromptInput.dataset.nativeDefaultPrompt =
+				config.decision_prompt_native_default;
+			e.decisionPromptInput.dataset.nativeQuestion =
+				config.decision_prompt_native_question;
+			e.decisionPromptInput.dataset.nativeContext =
+				config.decision_prompt_native_context || "";
+			e.decisionPromptInput.dataset.botAliases =
+				(Array.isArray(config.bot_aliases) ? config.bot_aliases.join("、") : "") ||
+				"未配置";
 		}
+		if (typeof config.decision_api_available === "boolean")
+			setState({ decisionApiAvailable: config.decision_api_available });
+		updateDecisionBackend();
 		if (e.whitelistInput) {
 			const whitelist = parseWhitelist(e.whitelistInput.value);
 			e.whitelistInput.value = whitelist.join("\n");
@@ -411,6 +413,7 @@ export function createConfigIo(deps) {
 		// validateWhitelist 在无 focus 入参时不抢焦点，适合此处。
 		for (const field of numberFields) validateField(field);
 		validateWhitelist();
+		baselineSnapshot = snapshotConfig();
 		setDirty(false);
 		if (e.configForm) e.configForm.inert = false;
 		setSaving(false);
@@ -525,13 +528,17 @@ export function createConfigIo(deps) {
 			// 与任何单个 ID 都不相等，于是两条以上备用模型时每次都误报「不在列表」。
 			const offList =
 				listAvailable &&
-				providerConfigKeys(e.configForm).some((key) => {
-					const value = body[key];
-					const ids = Array.isArray(value) ? value : [value];
-					return ids.some((id) =>
-						providerNeedsManualInput(id, getProviderOptions(), listAvailable),
-					);
-				});
+				configControls(e.configForm)
+					.filter((control) => configControlIsActive(control, e.configForm))
+					.some(({ dataset }) => {
+						if (!dataset.configControl) return false;
+						const options = providerControls[dataset.configControl].getOptions();
+						const value = body[dataset.configKey];
+						const ids = Array.isArray(value) ? value : [value];
+						return ids.some((id) =>
+							providerNeedsManualInput(id, options, listAvailable),
+						);
+					});
 			if (offList) {
 				showToast("部分 Provider ID 不在列表中，已继续保存，请确认拼写无误");
 			}
@@ -555,7 +562,7 @@ export function createConfigIo(deps) {
 						configRevision: result.config_revision || state.configRevision,
 						requiresConfigRefresh: true,
 					});
-					// 与 markSaveUnknown 同一句话术：四个保存入口全被禁用时，
+					// 与 markSaveUnknown 同一句话术：保存按钮被禁用时，
 					// 用户需要知道"为什么点不动"和"该做什么"。
 					setSaveState("配置有更新，请刷新", "unknown");
 					showToast(`${errorText}，请刷新配置后重试`, true);
@@ -684,6 +691,7 @@ export function createConfigIo(deps) {
 	return {
 		setSaveState,
 		setDirty,
+		refreshDirty,
 		attachDirtyListeners,
 		setSaving,
 		setupValidation,

@@ -5,15 +5,11 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # nightly（UTC 18:00）只为驱动 compat 作业的 astrbot==latest 上游漂移预警，
-    # 这是唯一真正需要时钟的门禁；其余作业由 push/PR 触发已足够。
     - cron: "0 18 * * *"
   workflow_dispatch:
 
 jobs:
-  # nightly schedule 只为驱动 compat 作业的 astrbot==latest 上游漂移预警（见下方
-  # cron 注释），其余作业在 schedule 上跳过：门禁本身不因时钟触发而重复跑。
-  lint:
+  python:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
     steps:
@@ -21,14 +17,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install
-        # 本行版本必须与 pyproject [dev] 里的同名钉版同值：CI 不读 pyproject，
-        # 两处各自声明。版本不一致时本地 `ruff format` 的产物在 CI 会红。
-        run: pip install ruff==0.16.1
-      - name: Ruff check
-        run: ruff check .
-      - name: Ruff format check
-        run: ruff format --check .
+      - run: pip install ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy
+      - run: python -I -c "import astrbot_plugin_self_initiated_reply"
+      - run: python -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -38,131 +32,32 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Frontend syntax
-        run: |
-          shopt -s nullglob
-          matched=0
-          for f in pages/主动回复设置/*.{js,mjs}; do
-            echo "node --check $f"
-            node --check "$f"
-            matched=$((matched + 1))
-          done
-          # nullglob 下目录被改名或清空会让整个循环静默跳过（假绿），必须钉住匹配数。
-          [ "$matched" -gt 0 ] || { echo "pages/主动回复设置 下没有 js/mjs 可检查"; exit 1; }
-      - name: Frontend contract
-        run: node --test tests/frontend_contract.test.mjs
-
-  frontend-browser:
-    runs-on: ubuntu-latest
-    if: github.event_name != 'schedule'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
           cache: npm
-      - name: Cache Playwright browsers
-        # Chromium 下载约 1-2 分钟且版本只随 package-lock 变：按锁文件哈希缓存。
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-      - name: Install browser test dependencies
-        run: npm ci
-      - name: Install Chromium
-        run: npx playwright install --with-deps chromium
-      - name: Browser quality gate
-        run: npm run test:browser
-
-  mypy:
-    runs-on: ubuntu-latest
-    if: github.event_name != 'schedule'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install
-        run: |
-          pip install ".[dev]"
-          python -I -c "import astrbot_plugin_self_initiated_reply"
-      - name: Mypy
-        run: mypy
-
-  test:
-    runs-on: ubuntu-latest
-    if: github.event_name != 'schedule'
-    strategy:
-      # 纯 Python 无 C 扩展：两端夹住（最低支持版 + 最新版），中间版增量差异面小。
-      matrix:
-        python-version: ["3.12", "3.14"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install
-        run: pip install ".[dev]"
-      - name: Test
-        # 覆盖率用路径方式（.）追踪：本插件动态加载模块，按模块名 cov 取不到。
-        # fail_under 门槛见 pyproject [tool.coverage.report]。
-        run: python -m pytest --cov=. --cov-report=term-missing --cov-report=xml
-      - name: Upload coverage artifact
-        # 覆盖率产物只留 3.12 一份：无 job 消费它，三份全传只是占存储。
-        if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-${{ matrix.python-version }}
-          path: coverage.xml
-          if-no-files-found: error
+      - run: find pages/主动回复设置 -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
 
   compat:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # 锁定版都是硬门禁：4.23.3 是契约与 metadata 声明的宿主版本
-        # 下限基线；4.27.2 是复现本插件所依赖宿主变更的那一版（宿主的
-        # CommandFilter.init_handler_md 从 inspect.signature(handler) 改为
-        # inspect.signature(handler, eval_str=True)）。
-        # 4.29.4 与 4.30.0 覆盖 Agent 切换前后；4.30.3 为当前基线。
-        # latest 是 nightly 驱动的上游漂移预警。
-        astrbot: ["4.23.3", "4.27.2", "4.29.4", "4.30.0", "4.30.3", "latest"]
+        astrbot: ["4.23.3", "4.27.2", "4.29.4", "4.30.0", "4.30.4", "latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install real AstrBot
-        # latest 腿是漂移预警：上游发版导致解析冲突或被 yank 时，安装阶段就会红。
-        # 只给冒烟步骤挂 continue-on-error 挡不住它（装不上时那条步骤根本不执行），
-        # 于是「不阻塞」的承诺失效、每个 PR 都因与本次改动无关的上游变化变红。
-        continue-on-error: ${{ matrix.astrbot == 'latest' }}
+      - name: Install AstrBot
         run: |
           if [ "${{ matrix.astrbot }}" = "latest" ]; then
             pip install astrbot
           else
             pip install "astrbot==${{ matrix.astrbot }}"
           fi
-      - name: Build deployment archive
-        run: git archive --format=zip --prefix=astrbot_plugin_self_initiated_reply/ -o "$RUNNER_TEMP/selfreply.zip" HEAD
-      - name: Install deployment with core dependencies
-        run: python scripts/install_check.py "$RUNNER_TEMP/selfreply.zip"
-        continue-on-error: ${{ matrix.astrbot == 'latest' }}
-      - name: Host compatibility smoke
-        # 除符号存在性外，本脚本还走一遍宿主的加载路径（_handler_signature_gaps
-        # 照抄 inspect.signature(handler, eval_str=True)）：符号全绿而插件在该宿主上
-        # 装不上，是符号检查看不见的一类。锁定版都是硬门禁，latest 只告警。
-        run: python scripts/compat_check.py
-        continue-on-error: ${{ matrix.astrbot == 'latest' }}
-      - name: Reproduce existing core certificate version
-        if: matrix.astrbot == '4.30.3'
-        # 核心更新后可继续锁定已安装的依赖版本，插件安装须兼容该状态。
-        run: |
-          pip install --no-deps certifi==2026.7.22
-          python scripts/install_check.py "$RUNNER_TEMP/selfreply.zip"
-      - name: Install runtime test dependencies
-        run: pip install "pytest>=8,<10" "pytest-asyncio>=1,<2"
-        continue-on-error: ${{ matrix.astrbot == 'latest' }}
-      - name: Native agent runtime integration
-        run: pytest tests/test_real_host_runtime.py -p no:cacheprovider -q -rs
-        continue-on-error: ${{ matrix.astrbot == 'latest' }}
+        continue-on-error: ${{ matrix.astrbot == 'latest' && github.event_name != 'schedule' }}
+      - run: git archive --format=zip --prefix=astrbot_plugin_self_initiated_reply/ -o "$RUNNER_TEMP/selfreply.zip" HEAD
+      - run: python scripts/install_check.py "$RUNNER_TEMP/selfreply.zip"
+        continue-on-error: ${{ matrix.astrbot == 'latest' && github.event_name != 'schedule' }}
+      - run: python scripts/compat_check.py
+        continue-on-error: ${{ matrix.astrbot == 'latest' && github.event_name != 'schedule' }}

@@ -8,13 +8,63 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.star import Context
 
-from .models import PLUGIN_ID, MessageRecord, history_display_name
-from .utils import content_to_text, conversation_history, raw_umo, redact_exc_text
+from .models import (
+    NATIVE_DECISION_QUOTE_CRITERIA,
+    NATIVE_DECISION_REPLY_CRITERIA,
+    PLUGIN_ID,
+    MessageRecord,
+    history_display_name,
+)
+from .utils import (
+    DecisionCallError,
+    content_to_text,
+    conversation_history,
+    raw_umo,
+    redact_exc_text,
+)
+
+# 引用判断使用独立的 0.5 阈值：decision_threshold 控制的是「要不要接话」。
+QUOTE_DECISION_THRESHOLD = 0.5
+
+
+def _decision_question_types() -> tuple[Any, Any] | None:
+    """AstrBot 4.29.4+ 公开的 Decision 问题/答案类型；旧宿主返回 None。"""
+    try:
+        from astrbot.api.provider import DecisionBooleanAnswer, DecisionBooleanQuestion
+    except ImportError:
+        return None
+    return DecisionBooleanAnswer, DecisionBooleanQuestion
+
+
+def _supports_boolean_criteria(question_type: Any) -> bool:
+    """4.29.x 的 DecisionBooleanQuestion 只接受 instructions；4.30+ 多了 criteria。"""
+    try:
+        return "criteria" in inspect.signature(question_type).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _decision_failure_reason(exc: BaseException) -> str:
+    """把宿主 DecisionError 归一为可展示原因（详情只进脱敏日志）。"""
+    if isinstance(exc, TimeoutError):
+        return "判断模型超时"
+    text = str(exc).lower()
+    if "not configured" in text:
+        return "未配置可用的 Decision Provider"
+    if "timed out" in text or "timeout" in text:
+        return "判断模型超时"
+    if "refused" in text:
+        return "判断模型拒绝了本次判断"
+    if any(cls.__name__ == "DecisionError" for cls in type(exc).__mro__):
+        return "Decision API 调用失败，请查看 AstrBot 日志"
+    return "判断模型异常，请查看 AstrBot 日志"
 
 
 class AstrBotBridge:
@@ -59,6 +109,67 @@ class AstrBotBridge:
         if image_urls:
             kwargs["image_urls"] = list(image_urls)
         return await self.context.llm_generate(**kwargs)
+
+    async def decision_evaluate(
+        self,
+        provider_id: str,
+        question: str,
+        state: str,
+        threshold: float,
+        quote_question: str | None = None,
+    ) -> dict[str, Any]:
+        """调用 AstrBot Decision API（4.29.4+）。
+
+        问题与判断规则走 ``instructions``，聊天记录只作为 ``state`` 证据；
+        通过 ``Context.decision.ask()`` 一次请求取回概率与可选的引用判断。
+        """
+        decision = getattr(self.context, "decision", None)
+        question_types = _decision_question_types()
+        if (
+            decision is None
+            or question_types is None
+            or not callable(getattr(decision, "ask", None))
+        ):
+            raise DecisionCallError(
+                "当前 AstrBot 不支持 Decision API（需 4.29.4+）",
+                "Decision API requires Context.decision and typed questions",
+            )
+        target = provider_id or None
+        answer_type, question_type = question_types
+        supports_criteria = _supports_boolean_criteria(question_type)
+        reply_fields: dict[str, Any] = {"instructions": question}
+        if supports_criteria:
+            reply_fields["criteria"] = NATIVE_DECISION_REPLY_CRITERIA
+        questions: dict[str, Any] = {"reply": question_type(**reply_fields)}
+        if quote_question:
+            quote_fields: dict[str, Any] = {"instructions": quote_question}
+            if supports_criteria:
+                quote_fields["criteria"] = NATIVE_DECISION_QUOTE_CRITERIA
+            questions["quote"] = question_type(**quote_fields)
+        try:
+            answers = await decision.ask(questions, state=state, provider_id=target)
+        except Exception as exc:
+            raise DecisionCallError(_decision_failure_reason(exc), str(exc)) from exc
+        reply_answer = answers.get("reply") if isinstance(answers, Mapping) else None
+        if not isinstance(reply_answer, answer_type):
+            raise DecisionCallError(
+                "Decision Provider 返回了无效的判断结果",
+                f"unexpected reply answer: {type(reply_answer).__name__}",
+            )
+        probability = float(reply_answer.probability)
+        result: dict[str, Any] = {
+            "should_reply": probability >= threshold,
+            "quote": None,
+            "probability": probability,
+            "quote_probability": None,
+        }
+        if quote_question and isinstance(answers, Mapping):
+            quote_answer = answers.get("quote")
+            if isinstance(quote_answer, answer_type):
+                quote_probability = float(quote_answer.probability)
+                result["quote_probability"] = quote_probability
+                result["quote"] = quote_probability >= QUOTE_DECISION_THRESHOLD
+        return result
 
     async def llm_generate_direct(
         self,

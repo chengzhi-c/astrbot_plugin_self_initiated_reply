@@ -1,4 +1,5 @@
-const MORE_ACTIONS_MEDIA = "(max-width: 460px)";
+const MORE_ACTIONS_MEDIA = "(max-width: 560px)";
+const COMPACT_NAV_MEDIA = "(max-width: 1024px)";
 const DIM_KEY = "selfreply-dim";
 const BOLD_KEY = "selfreply-bold";
 const REDUCED_MOTION_MEDIA = "(prefers-reduced-motion: reduce)";
@@ -111,6 +112,43 @@ function jumpToSection(targetId) {
   });
   return true;
 }
+// 导航点击后到用户真正开始滚动前，高亮锁在被点的分区：长距离平滑滚动会
+// 经过其他章节，靠近页底时目标也可能无法顶到阅读线，几何计算会改错。
+let navClickOverride = null;
+function releaseNavClickOverride() {
+  navClickOverride = null;
+}
+function updateActiveNav(els) {
+  if (navClickOverride) return;
+  const links = Array.from(document.querySelectorAll(".sidenav-link"));
+  if (!links.length) return;
+  const pairs = links
+    .map((link) => [link, document.getElementById(link.dataset.target)])
+    .filter(([, section]) => Boolean(section));
+  if (!pairs.length) return;
+  const y = window.scrollY || document.documentElement.scrollTop || 0;
+  const doc = document.documentElement;
+  const viewport = window.innerHeight || doc.clientHeight;
+  let active = pairs[0][0];
+  if (y <= 2) {
+    active = pairs[0][0];
+  } else if (y + viewport >= doc.scrollHeight - 2) {
+    active = pairs[pairs.length - 1][0];
+  } else {
+    const topbarBottom = els.topbar ? els.topbar.getBoundingClientRect().bottom : 0;
+    let blockerBottom = topbarBottom;
+    const nav = els.sidenavList?.closest(".sidenav");
+    if (nav && window.matchMedia(COMPACT_NAV_MEDIA).matches) {
+      blockerBottom = Math.max(blockerBottom, nav.getBoundingClientRect().bottom);
+    }
+    const readingLine = blockerBottom + 16;
+    for (const [link, section] of pairs) {
+      if (section.getBoundingClientRect().top <= readingLine) active = link;
+      else break;
+    }
+  }
+  if (!active.classList.contains("is-current")) setCurrentNav(els, active);
+}
 export function setupNav(els) {
   const links = Array.from(document.querySelectorAll(".sidenav-link"));
   if (!links.length) return;
@@ -124,25 +162,51 @@ export function setupNav(els) {
       } catch (_) {
         /* ignore */
       }
+      navClickOverride = link.dataset.target;
       setCurrentNav(els, link);
     });
   });
-  if ("IntersectionObserver" in window) {
-    const sections = links.map((l) => document.getElementById(l.dataset.target)).filter(Boolean);
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            const link = byTarget.get(entry.target.id);
-            if (link) setCurrentNav(els, link);
-          }
-        });
-      },
-      { rootMargin: "-28% 0px -62% 0px", threshold: 0 },
-    );
-    sections.forEach((s) => observer.observe(s));
+  // 用户开始滚动或操作页面时解除点击锁定，交回几何高亮。
+  window.addEventListener("wheel", releaseNavClickOverride, { passive: true });
+  window.addEventListener("touchstart", releaseNavClickOverride, { passive: true });
+  window.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (
+        event.target instanceof Element &&
+        !event.target.closest(".sidenav, .mobile-tabbar")
+      )
+        releaseNavClickOverride();
+    },
+    { passive: true },
+  );
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key))
+        releaseNavClickOverride();
+    },
+    true,
+  );
+  document.querySelectorAll("details").forEach((details) => {
+    details.addEventListener("toggle", () => {
+      if (!navClickOverride) updateActiveNav(els);
+    });
+  });
+  let initialId = "";
+  try {
+    initialId = decodeURIComponent((window.location.hash || "").slice(1));
+  } catch {
+    // 截断或手工损坏的 #hash 不应阻塞页面初始化，按无锚点处理。
   }
-  setCurrentNav(els, links[0]);
+  const initialLink = byTarget.get(initialId);
+  if (initialLink) {
+    navClickOverride = initialId;
+    setCurrentNav(els, initialLink);
+  } else {
+    setCurrentNav(els, links[0]);
+    updateActiveNav(els);
+  }
 }
 export function setupMobileTabs(els) {
   if (!els.mobileTabbar) return;
@@ -156,7 +220,9 @@ export function setupMobileTabs(els) {
     tab.addEventListener("click", () => {
       if (!jumpToSection(tab.dataset.target)) return;
       const link = byTarget.get(tab.dataset.target);
-      if (link) setCurrentNav(els, link);
+      if (!link) return;
+      navClickOverride = tab.dataset.target;
+      setCurrentNav(els, link);
     });
   });
 }
@@ -180,6 +246,22 @@ export function syncTopbarHeight(els) {
   new window.ResizeObserver(write).observe(els.topbar);
   write();
 }
+/* 横排吸顶导航的真实高度写入 --sidenav-h，锚点 scroll-margin 与阅读线共用。 */
+export function syncStickyNavOffset(els) {
+  const nav = els.sidenavList?.closest(".sidenav");
+  if (!nav) return;
+  const write = () => {
+    const compact = window.matchMedia(COMPACT_NAV_MEDIA).matches;
+    const height = compact ? Math.round(nav.getBoundingClientRect().height) : 0;
+    const root = document.documentElement;
+    if (root.style.getPropertyValue("--sidenav-h") === `${height}px`) return;
+    root.style.setProperty("--sidenav-h", `${height}px`);
+  };
+  if (typeof window.ResizeObserver === "function")
+    new window.ResizeObserver(write).observe(nav);
+  window.matchMedia(COMPACT_NAV_MEDIA).addEventListener("change", write);
+  write();
+}
 export function createScrollHandler(els) {
   let ticking = false;
   return () => {
@@ -187,6 +269,7 @@ export function createScrollHandler(els) {
     ticking = true;
     requestAnimationFrame(() => {
       updateTopbarStuck(els);
+      updateActiveNav(els);
       ticking = false;
     });
   };

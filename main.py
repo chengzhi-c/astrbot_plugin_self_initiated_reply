@@ -287,6 +287,15 @@ class SelfInitiatedReplyPlugin(Star):
                 temperature=self.settings.decision_temperature,
                 max_tokens=DECISION_MAX_TOKENS,
             ),
+            decision_evaluate=lambda provider_id, question, state, threshold, quote_question: (
+                self.bridge.decision_evaluate(
+                    provider_id=provider_id,
+                    question=question,
+                    state=state,
+                    threshold=threshold,
+                    quote_question=quote_question,
+                )
+            ),
             read_history=lambda umo, limit: self.bridge.read_astrbot_history(umo, limit=limit),
             build_image_context=self._vision.build_context,
             # 判断超时后仍未收敛的 provider 任务交同一隔离登记（与生成路径同源）。
@@ -511,6 +520,10 @@ class SelfInitiatedReplyPlugin(Star):
         ``stop_event()``, swallowing the message for every other plugin.
         """
         if str(text or "").lstrip().startswith("/"):
+            return True
+        # 私聊默认会被宿主自动唤醒，裸字 selfreply 仍是用户主动输入的命令；
+        # 调用方已确认 parse_command_text 成功，这里直接放行，不依赖点名判据。
+        if session_is_private(event_umo(event)):
             return True
         # is_explicit_direct_call 的第一判据就是宿主的 is_at_or_wake_command，
         # 不再重复调一次（宿主 callable 被同一个事件跑两遍）。

@@ -19,8 +19,15 @@ from .models import (
     CONTEXT_CAP_MARKER,
     DECISION_HISTORY_FLOOR,
     DECISION_JSON_CONTRACT,
+    DEFAULT_DECISION_CONTEXT_HEADER,
+    DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE,
+    DEFAULT_DECISION_PROMPT_TEMPLATE,
+    DEFAULT_NATIVE_DECISION_QUESTION,
+    DEFAULT_NATIVE_QUOTE_QUESTION,
+    MAX_STRING_LIST_ITEM_LEN,
     PLUGIN_ID,
     CheckTrigger,
+    DecisionEvaluateCallback,
     ImageContextCallback,
     ReadHistoryCallback,
     SessionState,
@@ -31,6 +38,7 @@ from .models import (
     sanitize_prompt_variable,
 )
 from .utils import (
+    DecisionCallError,
     build_history_text,
     cap_context_text,
     converge_cancelled_task,
@@ -56,6 +64,58 @@ QUOTE_DECISION_HINT = (
     "（例如在回应某个人的具体问题、对话已往下走了几句、或需要点明在接谁的话时），"
     "false 表示不必引用。"
 )
+# 默认上下文头里的 Bot 名称行：名称为空时整行省略，避免提示词出现空字段。
+_BOT_NAME_LINE_RE = re.compile(r"(?m)^Bot名称: \{bot_name\}\r?\n?")
+# 复用 LLM 模板时只取「判断规则」段；段后的输出要求、段前的任务/上下文不进入 rules。
+_RULES_HEADING_RE = re.compile(r"^[ \t]*判断规则[ \t]*[:：][ \t]*(.*)$")
+_NEXT_LLM_SECTION_RE = re.compile(
+    r"^[ \t]*(?:任务|输出(?:要求|格式| ?JSON)?|output\s+(?:requirements|format))[ \t]*[:：]",
+    re.IGNORECASE,
+)
+_LLM_TEMPLATE_MARKER_RE = re.compile(
+    r"(?i)(?:should_reply|\bjson\b|输出(?:要求|格式)|output\s+requirements|"
+    r"return\s+strict\s+json|^[ \t]*任务\s*[:：]|\{recent_messages\})",
+    re.MULTILINE,
+)
+_EVIDENCE_LINE_RE = re.compile(r"^(?:.*[:：]\s*)?\{(?:latest_message|recent_messages)\}\s*$")
+_EVIDENCE_REFERENCES = (
+    ("{recent_messages}", "聊天记录"),
+    ("{latest_message}", "最后一条消息"),
+)
+
+
+def _neutralize_evidence(rules: str) -> str:
+    kept: list[str] = []
+    for line in rules.splitlines():
+        if _EVIDENCE_LINE_RE.match(line.strip()):
+            continue
+        for token, label in _EVIDENCE_REFERENCES:
+            line = line.replace(token, label)
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def extract_decision_rules(text: str) -> str:
+    """从 LLM 模板中提取「判断规则」段；含输出契约但找不到规则段时回退内置规则。"""
+    cleaned = text.replace("\r\n", "\n")
+    lines = cleaned.splitlines()
+    start = next(
+        (index for index, line in enumerate(lines) if _RULES_HEADING_RE.match(line)),
+        None,
+    )
+    if start is not None:
+        body: list[str] = []
+        for line in lines[start + 1 :]:
+            if _NEXT_LLM_SECTION_RE.match(line):
+                break
+            body.append(line)
+        content = "\n".join(body).strip()
+        heading = lines[start].strip()
+        return _neutralize_evidence(f"{heading}\n{content}" if content else heading)
+    if _LLM_TEMPLATE_MARKER_RE.search(cleaned):
+        return ""
+    rules = _neutralize_evidence(cleaned)
+    return f"判断规则:\n{rules}" if rules else ""
 
 
 def _localtime_minutes() -> int:
@@ -74,6 +134,7 @@ class DecisionMaker:
         minutes_now: Callable[[], int] = _localtime_minutes,
         resolve_provider: Callable[[str], Awaitable[str]],
         llm_generate: Callable[[str, str], Awaitable[Any]],
+        decision_evaluate: DecisionEvaluateCallback,
         read_history: ReadHistoryCallback,
         build_image_context: ImageContextCallback,
         quarantine_task: Callable[[asyncio.Task[Any], str], None],
@@ -84,6 +145,7 @@ class DecisionMaker:
         self._quarantine_task = quarantine_task
         self._resolve_provider = resolve_provider
         self._llm_generate = llm_generate
+        self._decision_evaluate = decision_evaluate
         self._read_history = read_history
         self._build_image_context = build_image_context
         self._invalid_quiet_hours_logged: set[str] = set()
@@ -211,9 +273,8 @@ class DecisionMaker:
         判断模型关闭时按触发源分流：``patrol`` 放行（巡检本身即意图），其余拒绝
         （不打扰普通消息）。
 
-        失败时一律 fail-closed 返回 ``should_reply=False``，并用 reason 区分五种
-        原因，便于 /status 面板归因：provider 解析失败（业务故障，与"未找到"分开
-        以免误导运维）、未找到可用模型、超时、模型异常、返回非法 JSON。
+        失败时一律 fail-closed 返回 ``should_reply=False``，并用 reason 区分
+        provider 解析失败、未找到模型、超时、模型异常和 LLM 返回非法 JSON。
         每条出口都带 elapsed_sec，异常路径也不例外。
         """
         started = self._clock()
@@ -229,32 +290,56 @@ class DecisionMaker:
                 "reason": "判断模型关闭，非巡检触发拒绝",
                 "elapsed_sec": 0.0,
             }
-        provider_id = ""
-        try:
-            async with asyncio.timeout(self.settings.decision_timeout_sec):
-                provider_id = await self._resolve_provider(umo)
-        except Exception as exc:
-            # provider 解析链路的业务故障单独分类，避免被当作"未找到"误导运维。
-            logger.error(
-                "[%s] resolve decision provider failed: %s",
-                PLUGIN_ID,
-                redact_exc_text(exc),
+        native_decision = self.settings.decision_backend == "decision"
+        provider_id = self.settings.decision_provider_id if native_decision else ""
+        if not native_decision:
+            try:
+                async with asyncio.timeout(self.settings.decision_timeout_sec):
+                    provider_id = await self._resolve_provider(umo)
+            except Exception as exc:
+                # provider 解析链路的业务故障单独分类，避免被当作"未找到"误导运维。
+                logger.error(
+                    "[%s] resolve decision provider failed: %s",
+                    PLUGIN_ID,
+                    redact_exc_text(exc),
+                )
+                return {
+                    "should_reply": False,
+                    "reason": "判断模型解析失败",
+                    "elapsed_sec": self._clock() - started,
+                }
+            if not provider_id:
+                return {
+                    "should_reply": False,
+                    "reason": "未找到可用判断模型",
+                    "elapsed_sec": self._clock() - started,
+                }
+        if native_decision:
+            template = DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE
+            if self.settings.decision_prompt_custom:
+                # 同一模板字段跨模式复用：仅取「判断规则」段作为 Decision 规则；
+                # 非规则模板（含输出契约等）回落到内置规则。
+                template = (
+                    extract_decision_rules(self.settings.decision_prompt_template)
+                    or DEFAULT_DECISION_NATIVE_PROMPT_TEMPLATE
+                )
+        else:
+            template = (
+                self.settings.decision_prompt_template
+                if self.settings.decision_prompt_custom
+                else DEFAULT_DECISION_PROMPT_TEMPLATE
             )
-            return {
-                "should_reply": False,
-                "reason": "判断模型解析失败",
-                "elapsed_sec": self._clock() - started,
-            }
-        if not provider_id:
-            return {
-                "should_reply": False,
-                "reason": "未找到可用判断模型",
-                "elapsed_sec": self._clock() - started,
-            }
         try:
-            prompt = await self.build_decision_prompt(umo, state, trigger)
-        except asyncio.CancelledError:
-            raise
+            if native_decision:
+                question, prompt, quote_question = await self.build_native_decision_request(
+                    umo, state, trigger, raw=template
+                )
+            else:
+                prompt = await self.build_decision_prompt(
+                    umo, state, trigger, raw=template, include_json_contract=True
+                )
+                question = ""
+                quote_question = None
         except Exception as exc:
             # 提示词构建读宿主历史与 Vision 描述，两处都可能抛。这段必须有自己的
             # fail-closed 出口：让它穿出去就成了「delayed check failed」，而
@@ -271,7 +356,18 @@ class DecisionMaker:
         # 结束**，宿主 provider 若吞掉 CancelledError，判断任务永不返回 →
         # 会话锁与运行标记永不释放。wait 只等待、不含取消语义，未收敛的任务
         # 交隔离登记（同款取舍见 generation._graceful_stop）。
-        task = asyncio.ensure_future(self._llm_generate(provider_id, prompt))
+        if native_decision:
+            task = asyncio.ensure_future(
+                self._decision_evaluate(
+                    provider_id,
+                    question,
+                    prompt,
+                    self.settings.decision_threshold,
+                    quote_question,
+                )
+            )
+        else:
+            task = asyncio.ensure_future(self._llm_generate(provider_id, prompt))
         converged = False
         try:
             done, _ = await asyncio.wait({task}, timeout=self.settings.decision_timeout_sec)
@@ -301,6 +397,15 @@ class DecisionMaker:
             if not converged:
                 await self._converge_provider_task(task, "decision cancelled")
             raise
+        except DecisionCallError as exc:
+            # 适配层已把 DecisionError 归为可展示原因；原始详情脱敏后只进日志。
+            detail = redact_exc_text(exc)
+            logger.warning("[%s] decision model failed: %s", PLUGIN_ID, detail)
+            return {
+                "should_reply": False,
+                "reason": exc.reason,
+                "elapsed_sec": self._clock() - started,
+            }
         except Exception as exc:
             # SDK 异常可能含请求正文，状态只返回分类，脱敏详情留在服务端。
             detail = redact_exc_text(exc)
@@ -308,6 +413,26 @@ class DecisionMaker:
             return {
                 "should_reply": False,
                 "reason": "判断模型异常，请查看 AstrBot 日志",
+                "elapsed_sec": self._clock() - started,
+            }
+
+        if native_decision:
+            if not isinstance(response, dict):
+                return {
+                    "should_reply": False,
+                    "reason": "Decision Provider 返回了无效的判断结果",
+                    "elapsed_sec": self._clock() - started,
+                }
+            should_reply = bool(response.get("should_reply"))
+            probability = float(response["probability"])
+            quote = response.get("quote") if should_reply else None
+            return {
+                "should_reply": should_reply,
+                "reason": (
+                    f"Decision API 概率 {probability:.1%}"
+                    f"（阈值 {self.settings.decision_threshold:.1%}）"
+                ),
+                "quote": quote if isinstance(quote, bool) else None,
                 "elapsed_sec": self._clock() - started,
             }
 
@@ -332,8 +457,16 @@ class DecisionMaker:
     # 提示词构建与注入清理（不可信用户内容不能改变任务边界）
     # ------------------------------------------------------------------
 
-    async def build_decision_prompt(self, umo: str, state: SessionState, trigger: str) -> str:
-        aliases = "、".join(self.settings.bot_aliases) or "未配置"
+    async def _collect_decision_values(
+        self, umo: str, state: SessionState, trigger: str
+    ) -> tuple[dict[str, str], str]:
+        """收集判断所需的快照与聊天证据，返回模板变量与清理后的 Bot 名称。"""
+        aliases = "、".join(self.settings.bot_aliases)
+        # Bot 名称优先；未填写时沿用 1.6.0 的 Bot 昵称，保持旧模板与旧配置可用。
+        bot_name = sanitize_prompt_variable(
+            self.settings.bot_name or aliases, max_length=MAX_STRING_LIST_ITEM_LEN
+        )
+        bot_aliases = sanitize_prompt_variable(aliases or bot_name or "未配置", max_length=200)
         # 快照必须早于任何 await：build_recent_messages 会等宿主历史与识图（最长
         # 2×vision_timeout_sec）。在它们之后读 state.recent 时，期间到达的新消息会
         # 让「最后一条消息」与「最近消息列表」指向不同时刻，提示词自相矛盾。
@@ -349,12 +482,10 @@ class DecisionMaker:
         last_reply_age_sec = (
             max(0, int(self._clock() - state.last_proactive_at)) if state.last_proactive_at else -1
         )
-        recent = await self.build_recent_messages(
-            umo,
-            state,
-            # 下限见 DECISION_HISTORY_FLOOR 的取值理由；配置高于下限时尊重配置。
-            limit=max(DECISION_HISTORY_FLOOR, self.settings.decision_history_min_messages),
-        )
+        history_limit = max(DECISION_HISTORY_FLOOR, self.settings.decision_history_min_messages)
+        recent = await self.build_recent_messages(umo, state, limit=history_limit)
+        # 图片描述已有单独的数量和长度限制，先裁剪聊天记录，避免描述挤掉最新发言。
+        recent = cap_context_text(recent, MAX_DECISION_CONTEXT_CHARS, marker=CONTEXT_CAP_MARKER)
         image_context = await self._build_image_context(
             umo,
             enabled=self.settings.vision_judge_enabled,
@@ -368,47 +499,87 @@ class DecisionMaker:
         values = {
             "session": sanitize_prompt_variable(umo, max_length=200),
             "trigger": sanitize_prompt_variable(trigger, max_length=50),
-            "bot_aliases": sanitize_prompt_variable(aliases, max_length=200),
+            "bot_name": bot_name,
+            "bot_aliases": bot_aliases,
+            "history_limit": str(history_limit),
             # 年龄已在快照处钳到非负，理由见上方 last_message_age_sec 的注释。
             "last_message_age_sec": str(last_message_age_sec),
             "last_reply_age_sec": str(last_reply_age_sec),
             "latest_message": sanitize_prompt_variable(latest, max_length=500),
-            # recent_messages 是多行聊天记录：保留换行才能区分发言人与轮次；
-            # 超预算时保尾（不能用 sanitize 自带的保头截断，那会先丢最新几条，
-            # 与模板「优先参考最近至少 8 条」的要求相反）。
-            # 先截断再净化，避免超长历史的逐字符过滤阻塞事件循环。
             "recent_messages": sanitize_prompt_variable(
-                cap_context_text(recent, MAX_DECISION_CONTEXT_CHARS, marker=CONTEXT_CAP_MARKER),
-                max_length=None,
-                allow_newlines=True,
+                recent, max_length=None, allow_newlines=True
             ),
         }
-        # 不在此重复判空：``coerce_config_value`` 的 text 分支已把空串回落到
-        # ``reset_value``（唯一实现点在读侧），这里再兜一次就是第二份口径。
-        raw = self.settings.decision_prompt_template
-        rendered = re.sub(
+        return values, bot_name
+
+    @staticmethod
+    def _render_decision_template(raw: str, values: dict[str, str]) -> str:
+        return re.sub(
             r"\{([a-zA-Z0-9_]+)\}",
             lambda match: str(values.get(match.group(1), match.group(0))),
             raw,
+        ).strip()
+
+    async def build_native_decision_request(
+        self,
+        umo: str,
+        state: SessionState,
+        trigger: str,
+        *,
+        raw: str,
+    ) -> tuple[str, str, str | None]:
+        """构建 Decision API 请求：问题/规则进 instructions，聊天记录只进 state。"""
+        values, bot_name = await self._collect_decision_values(umo, state, trigger)
+        context_raw = DEFAULT_DECISION_CONTEXT_HEADER
+        rules_raw = raw
+        if not bot_name:
+            context_raw = _BOT_NAME_LINE_RE.sub("", context_raw)
+            rules_raw = _BOT_NAME_LINE_RE.sub("", rules_raw)
+        context = self._render_decision_template(context_raw, values)
+        rules = self._render_decision_template(rules_raw, values)
+        instructions = DEFAULT_NATIVE_DECISION_QUESTION
+        if rules:
+            instructions = f"{instructions}\n\n{rules}"
+        quote_question = (
+            DEFAULT_NATIVE_QUOTE_QUESTION if self.settings.quote_mode == "model" else None
         )
+        return instructions, context, quote_question
+
+    async def build_decision_prompt(
+        self,
+        umo: str,
+        state: SessionState,
+        trigger: str,
+        *,
+        raw: str,
+        include_json_contract: bool,
+    ) -> str:
+        values, bot_name = await self._collect_decision_values(umo, state, trigger)
+        if not bot_name:
+            raw = _BOT_NAME_LINE_RE.sub("", raw)
+        rendered = self._render_decision_template(raw, values)
+        if bot_name and "{bot_name}" not in raw:
+            rendered = f"Bot名称: {bot_name}\n\n{rendered}"
         if "{recent_messages}" not in raw and "{latest_message}" not in raw:
             rendered = rendered.strip() + "\n\n最近消息:\n" + values["recent_messages"]
         # 契约是否缺失只看**模板**（``raw``）：看 ``rendered`` 的话，群友只要在
         # 消息里写出 "should_reply" 就会让契约注入被静默抑制。
-        if "should_reply" not in raw or "reason" not in raw:
+        if include_json_contract and ("should_reply" not in raw or "reason" not in raw):
             rendered = rendered.rstrip() + "\n\n" + DECISION_JSON_CONTRACT
         # 引用决定只在 model 模式下要求模型给出；用户模板里若已自带 quote 约定
         # 就不再追加（避免重复指令）。
-        if self.settings.quote_mode == "model" and "quote" not in raw:
+        if include_json_contract and self.settings.quote_mode == "model" and "quote" not in raw:
             rendered = rendered.rstrip() + "\n\n" + QUOTE_DECISION_HINT
         return rendered.strip()
 
     async def build_recent_messages(self, umo: str, state: SessionState, *, limit: int) -> str:
+        # 0 明确不补读宿主历史；其余值补到实际参考条数（含 8 条下限）。
+        min_text_records = limit if self.settings.decision_history_min_messages > 0 else 0
         return await build_history_text(
             umo=umo,
             local_records=list(state.recent)[-limit:],
             read_history=self._read_history,
             limit=limit,
-            min_text_records=self.settings.decision_history_min_messages,
+            min_text_records=min_text_records,
             timeout_sec=self.settings.decision_timeout_sec,
         )

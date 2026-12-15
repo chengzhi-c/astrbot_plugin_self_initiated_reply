@@ -36,6 +36,10 @@ def snapshot_reply_event(event: Any) -> Any:
     snapshot.plugins_name = copy(event.plugins_name)
     snapshot._extras = event.get_extra().copy()
     snapshot._temporary_local_files = []
+    # copy 会连宿主的 _force_stopped 一起带来：原事件在本插件观察后可能被
+    # 其他处理器 stop_event()，而快照走的是全新的钩子/发送通道，必须从
+    # 可继续状态开始；不改原事件，只清快照上的标志。
+    snapshot._force_stopped = False
     snapshot.clear_result()
     return snapshot
 

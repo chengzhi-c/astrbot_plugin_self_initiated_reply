@@ -108,20 +108,17 @@ class SessionPipeline:
                 trigger,
                 collapse_whitespace(result),
             )
-            record_decision(self._last_decisions, umo, trigger, should_reply=False, reason=result)
-            return result
-        # 决策 INFO 先于代次复核：模型的结论是留给 INFO 的唯一排障入口，而
-        # 代次在判断期间变化恰恰是最需要知道"模型到底说了什么"的一条路径——
-        # 放到复核之后，这条路径上运营者既看不到日志也看不到裁决。
-        logger.info(
-            "[%s] decision session=%s trigger=%s should_reply=%s elapsed=%.2fs reason=%s",
-            PLUGIN_ID,
-            umo,
-            trigger,
-            result.get("should_reply"),
-            float(result.get("elapsed_sec") or 0.0),
-            collapse_whitespace(result.get("reason") or "-"),
-        )
+        else:
+            # 先记模型结论，再复核代次：过期结论仍可用于排障，但不进入会话状态。
+            logger.info(
+                "[%s] decision session=%s trigger=%s should_reply=%s elapsed=%.2fs reason=%s",
+                PLUGIN_ID,
+                umo,
+                trigger,
+                result.get("should_reply"),
+                float(result.get("elapsed_sec") or 0.0),
+                collapse_whitespace(result.get("reason") or "-"),
+            )
         if not self._gate.is_current(umo, expected_generation):
             # 登记丢弃理由而不是模型的结论：否则 /selfreply status 的「最近裁决」
             # 会显示一条本轮什么都没发生的「接话」（与 local_gate 分支同口径）。
@@ -133,6 +130,9 @@ class SessionPipeline:
                 reason=STALE_TASK_MESSAGE,
             )
             return STALE_TASK_MESSAGE
+        if isinstance(result, str):
+            record_decision(self._last_decisions, umo, trigger, should_reply=False, reason=result)
+            return result
         record_decision(
             self._last_decisions,
             umo,

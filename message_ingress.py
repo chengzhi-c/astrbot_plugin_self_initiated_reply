@@ -28,6 +28,7 @@ from .utils import (
     event_extra,
     event_text,
     event_umo,
+    is_at_or_wake_command_event,
     is_explicit_direct_call,
     is_self_message,
     redact_exc_text,
@@ -163,11 +164,17 @@ def _track_direct_reply(
             and plugin.settings.enabled_message_trigger
             and state.last_active_at > state.last_proactive_observed_at
         ):
+            # 静默从最后一次普通回复结束起算：只等「消息后延迟」会在慢回复时
+            # 提前落到闸门前被拦掉，补充消息就再也没有机会重判。
             plugin._scheduler.schedule_delayed_check(
                 umo,
                 delay_sec=max(
                     0.0,
-                    state.last_active_at + plugin.settings.message_delay_sec - now_ts(),
+                    max(
+                        state.last_active_at + plugin.settings.message_delay_sec,
+                        state.last_direct_reply_at + plugin.settings.min_silence_sec,
+                    )
+                    - now_ts(),
                 ),
                 trigger=CheckTrigger.MESSAGE_DELAY,
                 force=False,
@@ -219,10 +226,11 @@ def _accepted_content(
             and is_explicit_direct_call(event, text)
             and plugin.settings.skip_after_direct_call
         )
-        # 只作废旧任务，保留最近事件和图片供后续上下文使用。
-        if plugin.settings.abandon_stale_on_new_message or direct_call:
-            plugin._gate.advance(umo)
+        # 只作废旧任务，保留最近事件和图片供后续上下文使用。机器人自己的
+        # 回显既不是用户新消息，也不该推进代次取消待执行的检查。
         if not is_self_message(event):
+            if plugin.settings.abandon_stale_on_new_message or direct_call:
+                plugin._gate.advance(umo)
             state = plugin._state_for(umo)
             active_at = max(now_ts(), math.nextafter(state.last_active_at, math.inf))
             # 无正文的活动也刷新静默，但不重新打开已回复过的观察窗口。
@@ -328,6 +336,14 @@ async def handle_incoming_message(
         umo=umo,
         clean_text=clean_text,
     )
+    # 私聊默认自动唤醒宿主：这条消息同时会收到普通回复，按直接对话跟踪其
+    # 回复（skip_after_direct_call），等回复进入本地上下文后再判断补充消息。
+    if (
+        plugin.settings.skip_after_direct_call
+        and session_is_private(umo)
+        and is_at_or_wake_command_event(event)
+    ):
+        _track_direct_reply(plugin, event, umo, plugin._state_for(umo))
     if has_images:
         try:
             await _capture_images(
